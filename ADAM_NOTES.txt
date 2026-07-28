@@ -1,0 +1,4 @@
+To check the test variable in memory:
+
+cd /home/adam/Adam/bdshot_stm32h562
+openocd -f openocd.cfg -c "init" -c "reset run" -c "sleep 2000" -c "halt" -c "mdw 0x20002268 1" -c "resume" -c "shutdown"
