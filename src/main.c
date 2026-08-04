@@ -7,13 +7,25 @@
 #include "timer.h"
 #include "serial.h"
 #include "kiss_telemetry.h"
+#include "usb_cdc.h"
+#include "bootloader.h"
 #include <string.h>
 
 // Bench-only: ramps a fixed test throttle so the DShot/BDShot output and
 // telemetry path can be exercised on a scope/motor without a host link (no
 // USB CDC transport is ported in this phase - see CMakeLists.txt/README).
-// Default OFF. Not for flight - motor values stay at 0 (disarmed) otherwise.
-#define BENCH_THROTTLE_TEST
+//
+// *** CURRENTLY DISABLED. ***
+// Now that the USB CDC host link works, throttle comes from the host over the
+// 0xAA packet protocol (python/ GUI or CLI), so this self-ramp is off - it
+// would fight the host for control of the motor values.
+//
+// Re-enable it ONLY for host-free bench work, and read this first:
+// PROPELLERS OFF. When enabled it ramps ALL FOUR motors to ~28% throttle
+// (DShot 48 -> 600 on the 48..2047 scale) and loops up and down forever with
+// no input from you. It also feeds the watchdog unconditionally, so the
+// watchdog will NOT stop the ramp. Not for flight.
+//#define BENCH_THROTTLE_TEST
 
 int main()
 {
@@ -58,6 +70,11 @@ int main()
     }
 #endif
 
+    // USB CDC: gives the host a /dev/ttyACM0 to talk to, whose only job right
+    // now is carrying the "enter DFU" request so flash_dfu.sh needs no BOOT0
+    // press and no ST-Link. Polled from the main loop below.
+    usb_cdc_init();
+
     USART3_SendString("STM32H562 is starting");
     debug_test_variable = 3; // MCU has started
 
@@ -70,6 +87,11 @@ int main()
         uint64_t t0 = get_global_time();
         while (!(motors_ready_1 && motors_ready_2)) {
             if (get_global_time() - t0 > 10000) break;   // 10 ms cap per cycle
+        }
+        // USB is serviced entirely from USB_DRD_FS_IRQHandler, so enumeration
+        // proceeds normally even while this ~1s disarm loop is running.
+        if (usb_cdc_bootloader_requested()) {
+            systemResetToBootloader();      // does not return
         }
         delay_micro(1000);
     }
@@ -94,6 +116,13 @@ int main()
     while (1)
     {
         uint64_t start = get_global_time();
+
+        // The USB ISR only raises a flag; the reset itself happens here, in
+        // thread context, so the control transfer's status stage can complete
+        // and the host does not see the device vanish mid-transaction.
+        if (usb_cdc_bootloader_requested()) {
+            systemResetToBootloader();      // does not return
+        }
 
 #ifdef BENCH_THROTTLE_TEST
         // Bench-only fixed ramp for scope/motor bring-up testing - see the
@@ -154,7 +183,7 @@ int main()
         // Send BDshot frame and receive ESC response
         update_motors();
 
-        // Wait for BDShot cycle to complete
+        // Wait for BDShot cycle to complete.
         while (!(motors_ready_1 && motors_ready_2)) {
             if (get_global_time() - start > 10000) break;
         }

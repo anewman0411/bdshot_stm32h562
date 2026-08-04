@@ -38,12 +38,19 @@ set(C_flags "${MCU_flags} ${C_DEFS} -Wall -fdata-sections -ffunction-sections -f
 set(AS_flags "${MCU_flags} -Wall -fdata-sections -ffunction-sections")
 set(LD_flags "${MCU_flags} -specs=nano.specs -specs=nosys.specs  -T${linker_script} ${LD_include} -Wl,--print-memory-usage -u _printf_float ")
 
-# USB CDC host link + buttonless-DFU bootloader are NOT ported yet - the
-# STM32H562's OTG core needs a fresh STM32H5xx_HAL_Driver-based PCD/LL_USB
-# port, tracked as a follow-up. src/bootloader.c, src/fourway.c, src/usb_it.c,
-# USB_DEVICE/ and Middlewares/ are left in the tree (untouched, still
-# F4-flavored) for that future work but are intentionally excluded here.
+# The USB CDC host link is NOT ported yet - the STM32H562's USB core needs a
+# fresh STM32H5xx_HAL_Driver-based PCD/LL_USB port, tracked as a follow-up.
+# src/fourway.c, src/usb_it.c, USB_DEVICE/ and Middlewares/ are left in the tree
+# (untouched, still F4-flavored) for that future work but are intentionally
+# excluded here.
+#
+# src/bootloader.c IS now ported to the H5 and built: it provides the
+# reset-time jump into the ROM DFU bootloader. Its trigger (the bootKey magic)
+# currently comes from the host over SWD via flash_dfu.sh, since without a USB
+# CDC or USART3 RX link the firmware has no way to be asked over a cable.
 add_executable(${TARGET_ELF}
+src/bootloader.c
+src/usb_cdc.c
 src/bdshot.c
 src/filters.c
 src/telemetry.c

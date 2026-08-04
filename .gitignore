@@ -59,3 +59,12 @@ dkms.conf
 .repomix/
 __pycache__
 /python/__pycache__/
+
+# LaTeX build artefacts (doc/manual). The generated manual.pdf is deliberately
+# NOT ignored - it is the deliverable, and useful to have without a TeX install.
+*.aux
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+doc/manual/*.log

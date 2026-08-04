@@ -1,0 +1,1061 @@
+\documentclass[11pt, a4paper, openany]{report}
+\input{preamble}
+
+\begin{document}
+
+% ===========================================================================
+% Title page
+% ===========================================================================
+\begin{titlepage}
+\centering
+\vspace*{2.2cm}
+
+{\Huge\bfseries\color{accentdark} BDShot on STM32H562\par}
+\vspace{0.5cm}
+{\LARGE\color{accent} User Manual\par}
+
+\vspace{1.4cm}
+\rule{\textwidth}{1.2pt}
+\vspace{0.5cm}
+
+{\large
+Bidirectional DShot (BDShot) ESC control and eRPM telemetry\\[2pt]
+for the STM32H562RGT6, Cortex-M33 @ 240\,MHz\par}
+
+\vspace{0.4cm}
+\rule{\textwidth}{1.2pt}
+
+\vspace{3.2cm}
+
+\begin{tcolorbox}[
+  enhanced, colback=warnbg, colframe=warnln, boxrule=0pt, leftrule=3pt,
+  arc=2pt, width=0.92\textwidth, left=12pt, right=12pt, top=10pt, bottom=10pt
+]
+\textbf{\large Bench firmware --- not flight-ready.}\\[4pt]
+This project is at bring-up stage. The bit-bang DShot timing has been
+re-derived arithmetically for this MCU but \emph{not} verified with an
+oscilloscope, and the telemetry decode path has not been exercised against
+real ESCs. Read Chapter~\ref{ch:safety} before connecting a battery.
+\end{tcolorbox}
+
+\vfill
+{\small Repository: \code{bdshot_stm32h562} \quad$\cdot$\quad Licence: Apache~2.0\par}
+\vspace{0.6cm}
+\end{titlepage}
+
+% ===========================================================================
+\tableofcontents
+\thispagestyle{plain}
+
+% ===========================================================================
+\chapter{Safety}
+\label{ch:safety}
+% ===========================================================================
+
+This chapter is short deliberately. Read all of it.
+
+\begin{dangerbox}[Propellers off]
+Remove the propellers before connecting a battery, every time, without
+exception. A motor that spins unexpectedly with a prop fitted causes serious
+injury. Nothing in this manual assumes props are fitted, and no procedure here
+requires them.
+\end{dangerbox}
+
+\section{Why this firmware in particular deserves care}
+
+Two properties of this build make unexpected motor movement more likely than
+usual:
+
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{Bench mode spins motors with no input from you.} If
+    \code{BENCH_THROTTLE_TEST} is enabled in \code{src/main.c}, the firmware
+    ramps \emph{all four} motors to roughly 28\,\% throttle about one second
+    after power-up and loops up and down forever. It also feeds the watchdog
+    unconditionally, so the watchdog will \emph{not} stop it. It ships
+    disabled --- confirm that before powering up (Section~\ref{sec:benchmode}).
+  \item \textbf{The DShot timing is unverified.} The pulse widths are computed,
+    not measured. If an ESC misreads them, the throttle it applies is not the
+    throttle you commanded.
+\end{itemize}
+
+\section{Bench setup checklist}
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item Propellers removed.
+  \item Airframe physically restrained --- clamped, strapped, or bolted down.
+    Four motors at 28\,\% will move an unsecured frame.
+  \item Battery disconnect within arm's reach, and nothing in the way of it.
+  \item Eye protection if any motor bell is exposed.
+  \item Current-limited supply or a smoke-stopper for first power-up of a new
+    board, rather than a LiPo.
+  \item Common ground between the board and every ESC before power is applied
+    (Section~\ref{sec:escwiring}).
+\end{enumerate}
+
+\begin{warnbox}[Order of operations]
+Connect signal and ground \emph{before} battery power, and disconnect battery
+power \emph{before} signal and ground. Hot-plugging a signal wire into a
+powered ESC can drive current through the MCU's protection diodes.
+\end{warnbox}
+
+\section{Electrical limits}
+
+\begin{center}
+\begin{tabular}{@{}L{5.2cm}L{8.6cm}@{}}
+\toprule
+\textbf{Item} & \textbf{Limit} \\
+\midrule
+Logic level & 3.3\,V. ESC signal lines are 3.3\,V here. Most ESCs
+  accept this, but do not feed 5\,V back into a motor pin. \\
+Motor pins & \pin{PA2}, \pin{PA3}, \pin{PB0}, \pin{PB1} --- signal only,
+  never connect these to battery voltage. \\
+Board supply & Do not back-feed the board from an ESC BEC while it is also
+  powered over USB unless you know the board isolates them. \\
+USB & Data cable required. Charge-only USB-C cables power the board while the
+  PC sees nothing at all. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ===========================================================================
+\chapter{Introduction}
+% ===========================================================================
+
+\section{What this project is}
+
+This is a bidirectional DShot implementation for the \textbf{STM32H562RGT6},
+ported from a sibling STM32F405 project. It drives up to four ESCs with
+DShot600 and decodes the eRPM telemetry the ESC sends back on the \emph{same
+single wire}.
+
+The DShot waveform is produced by \textbf{bit-banging}: a timer paces a GPDMA
+channel that writes precomputed patterns straight to the GPIO \code{BSRR}
+register. There is no PWM peripheral involved. The same channels, reconfigured,
+sample the pin to capture the ESC's reply.
+
+\section{DShot and bidirectional DShot in one page}
+
+\textbf{DShot} is a digital ESC protocol. Instead of an analogue pulse width,
+it sends a 16-bit frame: 11 bits of throttle, 1 telemetry-request bit, and a
+4-bit CRC. Each bit is a fixed-length pulse whose \emph{duty cycle} encodes 0
+or 1 --- long high for a one, short high for a zero.
+
+\begin{center}
+\begin{tikzpicture}[x=1.55cm, y=0.62cm]
+  % --- bit labels, well clear of everything else -----------------------
+  \node[font=\small\bfseries, text=accentdark] at (1.5, 4.5) {bit = 1};
+  \node[font=\small\bfseries, text=accentdark] at (4.5, 4.5) {bit = 0};
+
+  % --- bit-period span --------------------------------------------------
+  \draw[<->, accentdark, semithick] (0,3.3) -- (3,3.3)
+    node[midway, above=1pt, font=\scriptsize] {bit period $1.667\,\mu$s};
+  \draw[accentdark!35, densely dotted] (0,0) -- (0,3.3);
+  \draw[accentdark!35, densely dotted] (3,0) -- (3,3.3);
+
+  % --- baseline ---------------------------------------------------------
+  \draw[->, rulegrey, thick] (-0.25,0) -- (8.5,0);
+
+  % --- waveform ---------------------------------------------------------
+  \draw[accent, very thick]
+    (0,0) -- (0,2.2) -- (2.325,2.2) -- (2.325,0) -- (3,0)
+        -- (3,2.2) -- (3.9,2.2)   -- (3.9,0)   -- (6,0);
+
+  % --- high-time spans, staggered so the labels cannot collide ----------
+  \draw[<->, dangerln, semithick] (0,-1.0) -- (2.325,-1.0);
+  \node[font=\scriptsize, text=dangerln, anchor=east] at (-0.35,-1.0)
+    {$T_{1H}=1.29\,\mu$s\ (77.5\,\%)};
+
+  \draw[<->, dangerln, semithick] (3,-2.3) -- (3.9,-2.3);
+  \node[font=\scriptsize, text=dangerln, anchor=west] at (4.15,-2.3)
+    {$T_{0H}=0.50\,\mu$s\ (30\,\%)};
+
+  \draw[dangerln!35, densely dotted] (2.325,0) -- (2.325,-1.0);
+  \draw[dangerln!35, densely dotted] (3.9,0)   -- (3.9,-2.3);
+
+  % --- continuation -----------------------------------------------------
+  \node[font=\scriptsize, text=codecom, anchor=west] at (6.25,1.1)
+    {$\cdots$ 16 bits,};
+  \node[font=\scriptsize, text=codecom, anchor=west] at (6.25,0.45)
+    {$26.7\,\mu$s/frame};
+\end{tikzpicture}
+\end{center}
+
+\textbf{Bidirectional DShot} adds a reply. After the controller finishes its
+frame, it releases the line; the ESC then drives the \emph{same} wire with a
+21-bit response carrying the motor's electrical RPM. The response is
+\textbf{inverted} relative to the command, which is how each end tells the two
+apart. This is why the wire is bidirectional and why the timing is delicate ---
+the MCU must turn the pin around from output to input quickly enough to catch
+the reply.
+
+From eRPM, mechanical RPM follows from the motor's pole count:
+\[
+  \text{RPM} = \frac{\text{eRPM} \times 2}{\text{poles}}
+\]
+with \code{MOTOR_POLES_NUMBER} (default 14) set in \code{src/global_constants.h}.
+
+\section{Hardware target}
+
+\begin{center}
+\begin{tabular}{@{}L{4.6cm}L{9.2cm}@{}}
+\toprule
+MCU & STM32H562RGT6, Cortex-M33, 64-pin LQFP \\
+System clock & 240\,MHz (not the 250\,MHz maximum --- see
+  Section~\ref{sec:clock}) \\
+Flash / RAM & 1\,MB dual-bank / 640\,KB \\
+Motor outputs & 4, bit-banged via TIM1/TIM8 + GPDMA1 \\
+Host link & USB CDC on \pin{PA11}/\pin{PA12}, enumerates as
+  \code{0483:5741} \\
+Debug console & USART3 TX on \pin{PB10}, 115200\,baud \\
+ESC telemetry & KISS protocol on USART3 RX (\pin{PB11}), AM32 only \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Current status}
+
+\begin{center}
+\begin{tabular}{@{}L{7.2cm}L{6.6cm}@{}}
+\toprule
+\textbf{Feature} & \textbf{State} \\
+\midrule
+Clock / PLL bring-up (240\,MHz) & Working \\
+DShot600 output via GPDMA1 bit-bang & Working, timing unverified on scope \\
+BDShot eRPM decode & Working, untested against real ESCs \\
+KISS telemetry (USART3) & Working \\
+eRPM filtering (MAD / EMA / Kalman) & Working \\
+USB CDC host link & Working \\
+Buttonless USB-C DFU flashing & Working \\
+\code{python/} GUI and CLI & Working \\
+4-way configurator passthrough & Not ported \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{notebox}
+The 4-way passthrough files (\code{src/fourway.c}, \code{src/usb_it.c},
+\code{USB_DEVICE/}, \code{Middlewares/}) are still in the tree but excluded
+from the build. They target the F405's Synopsys OTG\_FS core; the H562 uses a
+completely different USB peripheral (\code{USB_DRD_FS}), so they cannot simply
+be retargeted. They are kept as reference, not dead code.
+\end{notebox}
+
+% ===========================================================================
+\chapter{Quick start}
+% ===========================================================================
+
+For a board that already runs this firmware. If yours is blank, do
+Section~\ref{sec:firstflash} first.
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Build}
+\begin{lstlisting}[style=shell]
+mkdir -p build && cd build
+cmake .. && make
+\end{lstlisting}
+
+  \item \textbf{Flash} --- one USB-C cable, no buttons
+\begin{lstlisting}[style=shell]
+./flash_dfu.sh
+\end{lstlisting}
+
+  \item \textbf{Confirm the board is alive}
+\begin{lstlisting}[style=shell]
+lsusb | grep 0483
+ls /dev/ttyACM*
+\end{lstlisting}
+
+\begin{okbox}
+\begin{lstlisting}[style=shell]
+Bus 001 Device 052: ID 0483:5741 STMicroelectronics H562 DFU VCP
+/dev/ttyACM0
+\end{lstlisting}
+\end{okbox}
+
+  \item \textbf{Run the GUI} (propellers off)
+\begin{lstlisting}[style=shell]
+cd python && python main.py
+\end{lstlisting}
+\end{enumerate}
+
+% ===========================================================================
+\chapter{Toolchain setup}
+% ===========================================================================
+
+\section{System packages}
+
+\begin{lstlisting}[style=shell]
+sudo apt update
+sudo apt install -y git cmake make gcc-arm-none-eabi gdb-multiarch dfu-util
+pip install pyserial pyqt6 pyqtgraph
+\end{lstlisting}
+
+\section{OpenOCD --- must be built from source}
+
+\begin{warnbox}[The distro package will not work]
+Ubuntu's OpenOCD (0.11.0) predates the STM32H5 family and fails with
+\code{Can't find target/stm32h5x.cfg}. You need $\ge$ 0.13 from ST's fork.
+\end{warnbox}
+
+\begin{lstlisting}[style=shell]
+git clone https://github.com/STMicroelectronics/OpenOCD ~/tools/OpenOCD
+cd ~/tools/OpenOCD
+./bootstrap && ./configure && make
+sudo make install
+\end{lstlisting}
+
+This installs to \code{/usr/local/bin}, which precedes \code{/usr/bin} on the
+default \code{PATH}, so a plain \code{openocd} picks up the new build without
+removing the apt package.
+
+\begin{notebox}
+OpenOCD is only needed for first flash, recovery, and low-level debugging.
+Day-to-day flashing goes over USB-C and needs only \code{dfu-util}.
+\end{notebox}
+
+\section{Verify}
+
+\begin{lstlisting}[style=shell]
+arm-none-eabi-gcc --version
+openocd --version      # must be >= 0.13 and know stm32h5x
+dfu-util --version
+\end{lstlisting}
+
+% ===========================================================================
+\chapter{Building}
+% ===========================================================================
+
+\begin{lstlisting}[style=shell]
+mkdir -p build && cd build
+cmake ..
+make
+\end{lstlisting}
+
+Products land in \code{bin/}:
+
+\begin{center}
+\begin{tabular}{@{}L{3.4cm}L{10.4cm}@{}}
+\toprule
+\code{bin/main.elf} & Full image with symbols --- used by OpenOCD and GDB \\
+\code{bin/main.bin} & Raw binary --- used by \code{dfu-util} / \code{flash_dfu.sh} \\
+\code{bin/main.hex} & Intel HEX \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{notebox}[On the RAM figure]
+The linker reports RAM at \textasciitilde100\,\% used. This is a reporting
+artefact, not a real constraint: the \code{.noinit} block is deliberately
+placed at the very top of physical RAM, so the reported span covers the whole
+region regardless of how little is actually occupied. See
+Section~\ref{sec:noinit}.
+\end{notebox}
+
+% ===========================================================================
+\chapter{Hardware connections}
+\label{ch:wiring}
+% ===========================================================================
+
+\section{Complete pinout}
+
+\begin{center}
+\begin{tabular}{@{}L{2.2cm}L{3.4cm}L{8.0cm}@{}}
+\toprule
+\textbf{Pin} & \textbf{Function} & \textbf{Notes} \\
+\midrule
+\pin{PA3}  & Motor 1 signal & GPDMA1 Ch0 / TIM1\_CH1 \\
+\pin{PB0}  & Motor 2 signal & GPDMA1 Ch1 / TIM8\_CH1 \\
+\pin{PB1}  & Motor 3 signal & GPDMA1 Ch1 / TIM8\_CH1 \\
+\pin{PA2}  & Motor 4 signal & GPDMA1 Ch0 / TIM1\_CH1 \\
+\midrule
+\pin{PA11} & USB D$-$ & AF10, \code{USB_DRD_FS} \\
+\pin{PA12} & USB D$+$ & AF10, \code{USB_DRD_FS} \\
+\midrule
+\pin{PB10} & USART3 TX & Debug console out, 115200 baud \\
+\pin{PB11} & USART3 RX & KISS telemetry in (AM32 ESCs only) \\
+\midrule
+\pin{GND}  & Ground & Must be common with every ESC \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{notebox}[Motors 1\,\&\,4 and 2\,\&\,3 share hardware]
+Motors 1 and 4 are both on GPIOA driven by GPDMA1 Channel~0; motors 2 and 3
+are both on GPIOB driven by Channel~1. Each channel writes a whole port at
+once, which is why the pairs update together. It also means a fault on one pin
+of a pair can affect the other.
+\end{notebox}
+
+\section{Connecting ESCs and the drone}
+\label{sec:escwiring}
+
+Each ESC needs exactly two wires to the flight controller board:
+
+\begin{center}
+\begin{tabular}{@{}L{4.0cm}L{9.8cm}@{}}
+\toprule
+\textbf{ESC wire} & \textbf{Goes to} \\
+\midrule
+Signal (usually white/yellow) & The motor pin from the table above \\
+Ground (black) & Board \pin{GND} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{dangerbox}[Ground first, and always]
+The ground wire is not optional. Without a shared reference the ESC sees the
+signal line floating at an arbitrary offset and may interpret noise as
+throttle. Connect ground before signal; disconnect it last.
+\end{dangerbox}
+
+Power comes from the battery to the ESCs directly --- never through the
+signal pins. A typical bench rig:
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item Propellers off, frame secured.
+  \item Battery \emph{disconnected}.
+  \item ESC signal $\rightarrow$ motor pin; ESC ground $\rightarrow$ board GND.
+  \item Motors bolted to the ESCs' three phase wires.
+  \item Board powered over USB-C from the PC.
+  \item Only now: connect the battery to the ESCs.
+\end{enumerate}
+
+\begin{warnbox}[Powering the board]
+During bring-up, power the board from USB and the ESCs from the battery. If
+you instead power the board from an ESC's BEC \emph{and} have USB plugged in,
+you have two supplies fighting unless the board is designed to handle it.
+\end{warnbox}
+
+\subsection{ESC firmware settings}
+
+Bidirectional DShot must be enabled in the ESC firmware itself --- it is not
+something the flight controller can switch on remotely. In BLHeli\_S/Bluejay
+or AM32 configurators this is usually called \emph{Bidirectional DShot} or
+\emph{DShot telemetry}. If it is off, commands still work but no telemetry
+comes back and all eRPM readings stay at zero.
+
+Set \code{ESE_BRAND} in \code{src/global_constants.h} to match: \code{1} for
+AM32, \code{0} for BLHeli\_S. It selects the response bitrate multiplier,
+which differs between the two.
+
+\section{Connecting the USB link}
+
+A single USB-C cable from the board to the PC carries both the host link and
+firmware flashing.
+
+\begin{warnbox}[Charge-only cables]
+Many USB-C cables carry power but no data lines. Symptom: the board powers up
+and the LEDs come on, but \code{lsusb} shows nothing whatsoever. Use a cable
+you have seen transfer data. Bypass docks and hubs during bring-up and plug
+directly into the machine.
+\end{warnbox}
+
+\section{Connecting the debug console (optional)}
+
+An FTDI or USB-TTL adapter gives a console that keeps working even when USB
+does not --- useful precisely when things are broken.
+
+\begin{center}
+\begin{tabular}{@{}L{4.6cm}L{5.0cm}L{4.2cm}@{}}
+\toprule
+\textbf{FTDI} & \textbf{Board} & \textbf{Direction} \\
+\midrule
+RXD (often yellow) & \pin{PB10} (USART3 TX) & board $\rightarrow$ PC \\
+TXD (often orange) & \pin{PB11} (USART3 RX) & PC $\rightarrow$ board \\
+GND & \pin{GND} & --- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Note the crossover: the adapter's \emph{receive} pin goes to the board's
+\emph{transmit} pin. Open it at \textbf{115200} baud:
+
+\begin{lstlisting}[style=shell]
+screen /dev/ttyUSB0 115200      # or: picocom -b 115200 /dev/ttyUSB0
+\end{lstlisting}
+
+\begin{okbox}
+\begin{lstlisting}[style=shell]
+STM32H562 is starting
+Disarming the motors
+Motors disarmed
+\end{lstlisting}
+\end{okbox}
+
+\begin{notebox}
+\pin{PB11} is shared. It is the KISS telemetry input from an AM32 ESC
+\emph{and} the debug console's receive line --- you cannot use both at once.
+For console-only work, leave the KISS wire disconnected.
+\end{notebox}
+
+% ===========================================================================
+\chapter{Flashing}
+% ===========================================================================
+
+\section{Normal use: buttonless USB-C}
+
+\begin{lstlisting}[style=shell]
+./flash_dfu.sh                 # flash bin/main.bin
+./flash_dfu.sh --enter         # enter DFU and stop, do not flash
+./flash_dfu.sh --probe         # verify the ROM bootloader address (needs ST-Link)
+\end{lstlisting}
+
+No BOOT0, no RESET, no ST-Link. The script tries each route into DFU in order
+and stops at the first that works:
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item Board already in DFU --- nothing needed but the cable.
+  \item CDC port present --- writes the trigger to \code{/dev/ttyACM0}.
+  \item ST-Link attached --- plants the magic word over SWD.
+  \item Otherwise --- asks you to tap BOOT0 and waits.
+\end{enumerate}
+
+In normal operation only the first two ever fire.
+
+\subsection{How it works}
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item The host writes \code{DFU!} to \code{/dev/ttyACM0}, or opens the port
+    at 1200\,baud and drops DTR (the Arduino convention). Both are handled in
+    \code{src/usb_cdc.c}.
+  \item The firmware writes the magic word \code{0xDEADBEEF} to \code{bootKey}
+    at the fixed address \code{0x2009FFE4}, then resets.
+  \item \code{.noinit} RAM is neither loaded from flash nor zeroed at startup,
+    so the word survives the reset.
+  \item \code{Reset_Handler} calls \code{checkForBootLoaderRequest()}
+    \emph{before} \code{.data}/\code{.bss} initialisation and jumps into the
+    ROM DFU bootloader.
+  \item \code{dfu-util} flashes over the same cable, and \code{:leave} makes
+    the board reboot into the new firmware.
+\end{enumerate}
+
+The ROM bootloader provides the USB DFU device itself, in silicon. That is why
+BOOT0 remains a reliable recovery path even when the application firmware is
+completely broken.
+
+\begin{notebox}[Two harmless messages]
+\code{dfu-util: Invalid DFU suffix signature} --- raw \code{.bin} files carry
+no DFU suffix. \code{Error during download get_status} --- \code{:leave} resets
+the board before \code{dfu-util} can read the final status. Neither indicates
+a failed write; judge success by \code{File downloaded successfully}.
+\end{notebox}
+
+\section{First flash and recovery}
+\label{sec:firstflash}
+
+A board that has never run this firmware cannot be asked to enter DFU, because
+there is nothing on it yet to listen. Use either method below once; every
+later flash can use USB-C.
+
+\subsection{With an ST-Link}
+
+\begin{lstlisting}[style=shell]
+openocd -f openocd.cfg -c "init" -c "halt" \
+  -c "flash write_image erase bin/main.elf" -c "verify_image bin/main.elf" \
+  -c "reset run" -c "exit"
+\end{lstlisting}
+
+\subsection{Without an ST-Link (BOOT0)}
+
+Hold \textbf{BOOT0}, tap \textbf{RESET}, release \textbf{BOOT0}. The chip comes
+up in its ROM bootloader with no firmware involvement at all. Then:
+
+\begin{lstlisting}[style=shell]
+dfu-util -a 0 -d 0483:df11 -s 0x08000000:leave -D bin/main.bin
+\end{lstlisting}
+
+\begin{okbox}
+\begin{lstlisting}[style=shell]
+Downloading to address = 0x08000000, size = 37812
+Download  [=========================] 100%
+File downloaded successfully
+\end{lstlisting}
+\end{okbox}
+
+\section{Keep the USB product ID consistent}
+
+The device ID \code{0483:5741} is hardcoded in three places. Change one
+without the others and auto-detection silently breaks:
+
+\begin{center}
+\begin{tabular}{@{}L{5.6cm}L{8.2cm}@{}}
+\toprule
+\code{src/usb_cdc.c} & \code{device_descriptor} --- the authority \\
+\code{flash_dfu.sh} & \code{CDC_ID} \\
+\code{python/serial_comm.py} & \code{BDSHOT_USB_PID} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ===========================================================================
+\chapter{The host link}
+% ===========================================================================
+
+\section{Running the GUI}
+
+\begin{lstlisting}[style=shell]
+cd python && python main.py
+\end{lstlisting}
+
+\code{python/serial_comm.py} finds the board by USB VID:PID, so the
+\code{serial_port} entry in \code{python/config.cfg} is only a fallback for
+unusual setups.
+
+\begin{warnbox}
+The GUI commands real throttle. Propellers off, frame secured, battery
+disconnect in reach.
+\end{warnbox}
+
+\section{Wire protocol}
+
+\code{src/serial.c} implements the same protocol as the sibling F405 build, so
+the \code{python/} tooling is shared between the two.
+
+\begin{center}
+\begin{tabular}{@{}L{3.0cm}L{1.4cm}L{9.4cm}@{}}
+\toprule
+\textbf{Direction} & \textbf{Bytes} & \textbf{Layout} \\
+\midrule
+host $\rightarrow$ board & 11 &
+  \code{0xAA} | \code{m1 m2 m3 m4} (u16 LE, 0--2047) | CRC16 over \code{[0..8]} \\
+board $\rightarrow$ host & 11 &
+  \code{0xAA} | \code{tele1..4} (u16 LE) | CRC16 over \code{[0..8]} \\
+board $\rightarrow$ host & 27 &
+  as above $+$ \code{temp, volt, curr, cons} (f32 LE) | CRC16 over \code{[0..24]} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+CRC16 is CCITT --- polynomial \code{0x1021}, initial value \code{0xFFFF}. The
+27-byte form is sent whenever fresh KISS telemetry is available; the 11-byte
+form otherwise.
+
+\begin{notebox}[Telemetry words are raw]
+The \code{tele} values are the \emph{raw} DShot telemetry words, not decoded
+eRPM. \code{parse_telemetry()} in \code{serial_comm.py} does the eRPM and EDT
+decoding on the host side. Do not expect them to read as RPM directly.
+\end{notebox}
+
+\section{The watchdog}
+
+Every valid packet feeds a 500\,ms watchdog (\code{WATCHDOG_TIMEOUT_MS}). If
+the host stops sending --- application closed, cable pulled, PC asleep --- all
+four motors are disarmed automatically. This is the main safety property of
+the host link, and it is why \code{BENCH_THROTTLE_TEST}, which feeds the
+watchdog unconditionally, must never be enabled on a flying machine.
+
+\section{Talking to it yourself}
+
+\begin{lstlisting}[style=py]
+from serial_comm import SerialComm, find_bdshot_port
+
+c = SerialComm(find_bdshot_port(), 921600, timeout=0.2)
+c.send_motors(0, 0, 0, 0)          # 0 = disarmed
+tele, kiss = c.recv_feedback()
+print(tele, kiss)
+c.close()
+\end{lstlisting}
+
+\begin{okbox}
+\code{(0, 0, 0, 0) None} on a board with no ESCs attached: no telemetry
+response, so the short packet form is used. This confirms the link end to end.
+\end{okbox}
+
+% ===========================================================================
+\chapter{Verifying with an oscilloscope}
+\label{ch:scope}
+% ===========================================================================
+
+The DShot pulse widths in this port were derived arithmetically from the F405
+build's measured values, then rescaled for this MCU's clock. They have
+\textbf{not} been confirmed on hardware. This chapter is how you confirm them.
+
+\section{Probe setup}
+
+\begin{center}
+\begin{tabular}{@{}L{4.4cm}L{9.4cm}@{}}
+\toprule
+Probe & $\times$10 setting. $\times$1 loads the line and rounds the edges. \\
+Signal & Probe tip on a motor pin --- \pin{PA3} for motor 1 is the
+  convenient one. \\
+Ground & Probe ground clip to board \pin{GND}, \emph{close} to the pin. \\
+Ground lead & Keep it short. A long clip lead adds ringing that looks like a
+  signal-integrity fault but is your probe. \\
+Coupling & DC. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Settings for a whole frame}
+
+\begin{center}
+\begin{tabular}{@{}L{4.4cm}L{9.4cm}@{}}
+\toprule
+Timebase & $5\,\mu s$/div --- one 16-bit frame is $26.7\,\mu s$ \\
+Vertical & 1\,V/div, expect 0\,V to 3.3\,V \\
+Trigger & Rising edge, level $\approx 1.65$\,V, normal mode \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+You should see a burst of 16 pulses, then a gap, repeating. With bench mode or
+the GUI running, the duty cycles visibly change as the throttle ramps.
+
+\section{Settings for bit timing}
+
+Zoom to \textbf{200\,ns/div} and trigger on a rising edge to measure a single
+bit. Use the scope's automatic pulse-width measurement rather than cursors.
+
+\begin{center}
+\begin{tabular}{@{}L{3.2cm}L{2.6cm}L{2.6cm}L{4.6cm}@{}}
+\toprule
+\textbf{Quantity} & \textbf{Configured} & \textbf{Duty} & \textbf{Source} \\
+\midrule
+Bit period      & $1.667\,\mu s$ & ---      & 400 ticks @ 240\,MHz \\
+$T_{1H}$ (a one) & $1.29\,\mu s$  & 77.5\,\% & \code{DSHOT_BB_1_LENGTH} = 31/40 \\
+$T_{0H}$ (a zero)& $0.50\,\mu s$  & 30.0\,\% & \code{DSHOT_BB_0_LENGTH} = 12/40 \\
+Frame           & $26.7\,\mu s$  & ---      & 16 bits \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{notebox}[Why these are not the spec numbers]
+The DShot specification's nominal duty cycles are 75\,\% and 37.5\,\%. The
+values above are the F405 build's \emph{measured} figures carried across,
+because real ESCs were found to decode them reliably. A discrepancy against
+the spec is therefore expected --- what matters is that the scope agrees with
+the table, and that your ESCs respond.
+\end{notebox}
+
+\subsection{If the measurements disagree}
+
+Adjust \code{DSHOT_BB_1_LENGTH} and \code{DSHOT_BB_0_LENGTH} in
+\code{src/global_constants.h}. They are expressed in \emph{sections}, where
+one bit is divided into \code{DSHOT_BB_FRAME_SECTIONS} = 40 sections of
+41.67\,ns each. Raising a value lengthens the high time.
+
+\section{Seeing the bidirectional reply}
+
+This is the harder measurement and the one most worth doing.
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item Connect a real ESC with bidirectional DShot enabled in its firmware.
+  \item Timebase $10\,\mu s$/div so a frame and the reply both fit.
+  \item Trigger on the rising edge of the command frame.
+\end{enumerate}
+
+After the 16-bit command you should see the line released, then the ESC
+driving a 21-bit response roughly $30\,\mu s$ later. \textbf{The response is
+inverted} --- idle high, pulsing low --- which is exactly how the two
+directions are distinguished on one wire.
+
+\begin{center}
+\begin{tabular}{@{}L{6.0cm}L{7.8cm}@{}}
+\toprule
+\textbf{What you see} & \textbf{What it means} \\
+\midrule
+Command frame only, no reply & ESC has bidirectional DShot disabled, or the
+  ESC never decoded the command \\
+Reply present, eRPM stays 0 & Decode-side problem --- check \code{ESE_BRAND}
+  matches your ESC \\
+Ragged or rounded edges & Probe grounding, or wire too long --- keep ESC
+  signal leads short \\
+Nothing at all & Wrong pin, no common ground, or firmware not running
+  (Section~\ref{sec:progress}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ===========================================================================
+\chapter{Configuration}
+% ===========================================================================
+
+All of these live in \code{src/global_constants.h} unless noted.
+
+\section{DShot}
+
+\begin{center}
+\begin{tabular}{@{}L{5.0cm}L{2.2cm}L{6.6cm}@{}}
+\toprule
+\textbf{Setting} & \textbf{Default} & \textbf{Meaning} \\
+\midrule
+\code{DSHOT_MODE}          & 600 & 300 also works; 150 and 1200 are not enabled \\
+\code{BDSHOT}              & 1   & 1 = bidirectional telemetry on \\
+\code{ESE_BRAND}           & 1   & 1 = AM32, 0 = BLHeli\_S (response bitrate) \\
+\code{MOTORS_COUNT}        & 4   & \\
+\code{MOTOR_POLES_NUMBER}  & 14  & Used for the eRPM $\rightarrow$ RPM conversion \\
+\code{WATCHDOG_TIMEOUT_MS} & 500 & Host silence before motors disarm \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{eRPM filtering}
+
+Three optional filters, applied in this order:
+
+\begin{center}
+\begin{tabular}{@{}L{4.4cm}L{2.0cm}L{7.4cm}@{}}
+\toprule
+\code{USE_MAD_FILTER}    & 1 & Median-absolute-deviation outlier rejection over
+  a 9-sample window (\code{MAD_K} = 3, roughly 99\,\% confidence) \\
+\code{USE_EMA_FILTER}    & 1 & Exponential moving average,
+  \code{EMA_ALPHA} = 0.2 --- higher means less smoothing and less lag \\
+\code{USE_KALMAN_FILTER} & 1 & Scalar Kalman smoother \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+For scope work, turning all three off gives you the raw decode and makes it
+obvious whether a problem is in reception or in filtering.
+
+\section{Clock}
+\label{sec:clock}
+
+SYSCLK is \textbf{240\,MHz}, not the H562's 250\,MHz maximum, for one reason:
+240{,}000{,}000 divides exactly by the DShot600 bit rate of 600{,}000\,Hz,
+giving a whole 400 timer ticks per bit. 250\,MHz does not divide evenly and
+would leave a timing residue on every bit.
+
+\begin{center}
+HSE 8\,MHz $\rightarrow$ PLL1 /M1 $\times$N60 /P2 $\rightarrow$ VCO 480\,MHz
+$\rightarrow$ SYSCLK 240\,MHz, at VOS0 with 5 flash wait states.
+\end{center}
+
+Only an 8\,MHz HSE crystal is supported; \code{setup.c} raises a compile-time
+\code{#error} for any other \code{HSE_VALUE}.
+
+\begin{warnbox}[Silicon erratum --- do not ``fix'' this]
+SYSCLK here is driven by \code{pll1_p_ck}, \emph{not} \code{pll1_r_ck}, per
+ES0565 erratum 2.2.27. Reconfiguring it to use PLL1R --- which looks more
+natural --- hangs the SW$\rightarrow$SWS clock switch forever, and the board
+appears dead. See the comment in \code{setup_PLL()}.
+\end{warnbox}
+
+\section{Bench mode}
+\label{sec:benchmode}
+
+\code{BENCH_THROTTLE_TEST} in \code{src/main.c} is \textbf{disabled by
+default}. It exists for scope work with no PC attached.
+
+\begin{dangerbox}
+When enabled, all four motors ramp between DShot 48 and 600 (about 28\,\%
+throttle) in steps of 5 every millisecond, looping forever, starting about one
+second after power-up with no input from you. It feeds the watchdog
+unconditionally, so the watchdog will not stop it. Propellers off. Never
+enable this on a machine that flies.
+\end{dangerbox}
+
+It also conflicts with the host link --- both write the same motor variables,
+so leave it off whenever you use the GUI.
+
+% ===========================================================================
+\chapter{Troubleshooting}
+% ===========================================================================
+
+\section{Is the firmware even running?}
+\label{sec:progress}
+
+\code{main.c} writes checkpoint values to \code{debug_test_variable}, which
+lives at a fixed RAM address. With an ST-Link attached you can read it while
+the target runs:
+
+\begin{lstlisting}[style=shell]
+openocd -f openocd.cfg -c "init" -c "reset run" -c "sleep 2000" \
+  -c "halt" -c "mdw 0x2009FFE0 1" -c "resume" -c "shutdown"
+\end{lstlisting}
+
+\begin{center}
+\begin{tabular}{@{}L{1.6cm}L{12.2cm}@{}}
+\toprule
+\textbf{Value} & \textbf{Meaning} \\
+\midrule
+0 or junk & Never reached \code{main()} --- bad image, or stuck in startup \\
+1 & Reached \code{main()} \\
+2 & Passed \code{setup()} --- clocks and PLL are up \\
+3 & Reached the main loop --- firmware is fully running \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+A value of 1 that never advances almost always means the PLL configuration is
+hanging --- see the erratum warning in Section~\ref{sec:clock}.
+
+\section{The PC does not see the board}
+
+Work through these in order; each rules out a layer.
+
+\begin{center}
+\begin{tabular}{@{}L{5.0cm}L{8.8cm}@{}}
+\toprule
+\textbf{Symptom} & \textbf{Cause and fix} \\
+\midrule
+\code{lsusb} shows nothing new & Charge-only cable, dock or hub in the way, or
+  dead port. Use a known data cable, straight into the machine. \\
+Nothing, even with BOOT0 held & The USB-C connector may not be wired to
+  \pin{PA11}/\pin{PA12} on your board. The ROM bootloader needs no firmware,
+  so if BOOT0 produces nothing the problem is hardware. \\
+\code{device descriptor read/64, error -71} & The chip is enumerating but its
+  replies are wrong --- a firmware bug, not a cable fault. Check
+  \code{dmesg}. \\
+Enumerates but no \code{/dev/ttyACM*} & Descriptors are being rejected. Check
+  \code{dmesg} for the specific complaint. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{lstlisting}[style=shell]
+lsusb
+ls /dev/ttyACM*
+sudo dmesg | tail -20
+\end{lstlisting}
+
+\begin{notebox}[An empty \code{lsusb} proves less than you think]
+A board running firmware with no USB support can never appear as
+\emph{anything} --- enumeration requires the chip to actively answer the host.
+So ``nothing appears'' does not distinguish a wiring fault from a firmware
+fault. To separate them, hold BOOT0 and tap RESET: the ROM bootloader's USB
+stack is in silicon, so if \code{0483:df11} appears, the hardware is fine.
+\end{notebox}
+
+\section{\code{flash\_dfu.sh} asks for a BOOT0 press}
+
+It has found no DFU device, no CDC port and no ST-Link. Almost always this
+means nothing is actually connected to the PC --- check \code{lsusb} first.
+Otherwise the running firmware predates the USB CDC support and cannot be
+asked remotely; flash once by Section~\ref{sec:firstflash} and it will work
+thereafter.
+
+\section{No telemetry / eRPM stays zero}
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item Bidirectional DShot enabled in the \emph{ESC's} firmware?
+  \item \code{ESE_BRAND} matching the ESC brand?
+  \item Common ground between board and ESC?
+  \item Does the scope show a reply at all (Chapter~\ref{ch:scope})? That
+    splits a reception problem from a decode problem.
+  \item Try with all three filters disabled to see the raw values.
+\end{enumerate}
+
+\section{Motors do not spin}
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item Is the firmware running --- \code{debug_test_variable} = 3?
+  \item Is anything commanding throttle? With bench mode off and no GUI
+    connected, motors stay at 0 by design.
+  \item Has the watchdog disarmed them? It fires after 500\,ms of host
+    silence.
+  \item Does the scope show DShot frames on the motor pin?
+  \item Are the ESCs armed? Most need a period of zero throttle first --- the
+    firmware sends about one second of it at startup.
+\end{enumerate}
+
+% ===========================================================================
+\chapter{Code map}
+% ===========================================================================
+
+\section{Source layout}
+
+\begin{center}
+\begin{tabular}{@{}L{4.4cm}L{9.4cm}@{}}
+\toprule
+\code{src/main.c}        & Startup, disarm sequence, main loop \\
+\code{src/setup.c}       & Clocks, PLL, GPIO, timers, GPDMA, USART3 \\
+\code{src/bdshot.c}      & DShot frame generation and BDShot capture \\
+\code{src/telemetry.c}   & eRPM decode from the raw response \\
+\code{src/filters.c}     & MAD / EMA / Kalman \\
+\code{src/kiss_telemetry.c} & KISS protocol over USART3 \\
+\code{src/usb_cdc.c}     & Bare-metal USB CDC device (\code{USB_DRD_FS}) \\
+\code{src/serial.c}      & \code{0xAA}/CRC16 host protocol, watchdog \\
+\code{src/bootloader.c}  & Reset-time jump into the ROM DFU bootloader \\
+\code{src/timer.c}       & Microsecond timebase (TIM5) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Fixed-address RAM}
+\label{sec:noinit}
+
+Two variables sit in a reserved 32-byte \code{.noinit} block at the very top
+of RAM. They are never zeroed at startup and never loaded from flash, so their
+values survive a software reset --- which is what makes the DFU handoff work.
+
+\begin{center}
+\begin{tabular}{@{}L{3.4cm}L{3.4cm}L{7.0cm}@{}}
+\toprule
+\textbf{Address} & \textbf{Variable} & \textbf{Purpose} \\
+\midrule
+\code{0x2009FFE0} & \code{debug_test_variable} & Boot progress checkpoint \\
+\code{0x2009FFE4} & \code{bootKey} & DFU request magic (\code{0xDEADBEEF}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{warnbox}[Order matters]
+The linker script lists these two explicitly and in this order so their
+addresses never move. Host-side tooling hardcodes them. If you add a new
+no-init variable, append it \emph{after} both --- inserting before them shifts
+\code{bootKey} and \code{flash_dfu.sh} will write the wrong word.
+\end{warnbox}
+
+\section{Design notes worth knowing}
+
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{USB is interrupt-driven, deliberately.} It is serviced from
+    \code{USB_DRD_FS_IRQHandler}, not polled from the main loop --- that loop
+    can block for up to 10\,ms waiting on a BDShot cycle, which is long enough
+    to stall enumeration.
+  \item \textbf{The DFU token is gated.} \code{DFU!} is only matched while the
+    packet parser is not mid-frame. Without that guard a throttle value whose
+    bytes happened to spell the token would reboot the board into the
+    bootloader mid-flight. A single-byte \code{R} escape was removed for the
+    same reason --- \code{0x52} occurs constantly in binary throttle data.
+  \item \textbf{The bootloader jump validates before it jumps.} The ROM
+    address \code{0x0BF97000} is taken from ST's documentation for the
+    H563/H573 and is not confirmed for the H562 against silicon. The code
+    checks that the vector table it finds looks real --- stack pointer in
+    SRAM, reset vector a Thumb address in system flash --- and boots the
+    application normally if not. A wrong address costs a boot, not a brick.
+    Confirm it with \code{./flash_dfu.sh --probe}.
+\end{itemize}
+
+% ===========================================================================
+\appendix
+\chapter{References}
+% ===========================================================================
+
+\section{Protocol}
+\begin{itemize}[leftmargin=1.4em]
+  \item \href{https://brushlesswhoop.com/dshot-and-bidirectional-dshot/}{What
+    is DShot and Bidirectional DShot} --- brushlesswhoop
+  \item \href{https://www.swallenhardware.io/battlebots/2019/4/20/a-developers-guide-to-dshot-escs}{A
+    Developer's Guide to DShot ESCs}
+  \item \href{https://github.com/bird-sanctuary/extended-dshot-telemetry}{Extended
+    DShot Telemetry (EDT) specification} --- mirrored locally at
+    \code{doc/Telemetry.md}
+\end{itemize}
+
+\section{ESC firmware}
+\begin{itemize}[leftmargin=1.4em]
+  \item \href{https://esc-configurator.com/}{Bluejay firmware / ESC configurator}
+  \item \href{https://oscarliang.com/bluejay-blheli-s/}{Bluejay setup guide} ---
+    Oscar Liang
+  \item \href{https://github.com/bird-sanctuary/bluejay/blob/main/src/Modules/DShot.asm}{Bluejay
+    DShot special commands}
+\end{itemize}
+
+\section{ST documentation}
+\begin{itemize}[leftmargin=1.4em]
+  \item RM0481 --- STM32H562/563/573 reference manual
+  \item ES0565 --- STM32H562/563/573 errata (erratum 2.2.27, PLL1P/PLL1R)
+  \item AN2606 --- STM32 system memory boot mode (H562 added in revision 63)
+  \item \href{https://community.st.com/t5/stm32-mcus/how-to-jump-to-system-bootloader-from-application-code-on-stm32/ta-p/49424}{How
+    to jump to system bootloader from application code}
+\end{itemize}
+
+\section{Local reference material}
+
+\code{doc/} contains standalone Python scripts that model the protocol
+independently of any hardware: \code{dshot.py}, \code{bdshot.py} and their
+\code{*_tutorial.py} companions, plus the KISS telemetry protocol PDF.
+
+\end{document}

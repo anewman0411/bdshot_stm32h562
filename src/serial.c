@@ -3,16 +3,33 @@
 #include "setup.h"
 #include "global_constants.h"
 #include "global_variables.h"
+#include "usb_cdc.h"
 #include <string.h>
 
 // ---------------------------------------------------------------------------
-//  NOTE: the USB CDC motor-command packet parser (SYNC_SEARCHING/SYNC_LOCKED
-//  state machine, process_packet(), send_feedback()) is not ported in this
-//  phase - there is no host transport on this board yet (H562's OTG core
-//  needs a fresh STM32H5xx_HAL_Driver-based PCD/LL_USB port, tracked as a
-//  follow-up). Only the peripheral-agnostic pieces still needed elsewhere
-//  (setup.c's SysTick_Handler, main.c) are kept.
+//  Host link: the 0xAA/CRC16 motor-command protocol spoken by python/.
+//
+//  Transport-agnostic - fed one chunk at a time by the USB CDC receive
+//  interrupt (usb_cdc.c handle_data_out). Ported from the sibling F405 build,
+//  whose GUI/CLI in python/ this is wire-compatible with.
+//
+//    host -> board (11 bytes):  0xAA | m1 m2 m3 m4 (u16 LE) | crc16 over [0..8]
+//    board -> host (11 bytes):  0xAA | tele1..4  (u16 LE) | crc16 over [0..8]
+//    board -> host (27 bytes):  as above + temp,volt,curr,cons (f32 LE)
+//                               with crc16 over [0..24], sent when fresh KISS
+//                               telemetry is available
+//
+//  The u16s sent back are the RAW DShot telemetry words, not decoded eRPM -
+//  python/serial_comm.py parse_telemetry() does the eRPM/EDT decode host-side.
 // ---------------------------------------------------------------------------
+
+typedef enum {
+    SYNC_SEARCHING,    // Looking for 0xAA sync byte
+    SYNC_LOCKED        // Found sync, receiving the rest of the packet
+} SyncState;
+
+static SyncState sync_state = SYNC_SEARCHING;
+static uint8_t   rx_index   = 0;  // bytes of the current 11-byte packet so far
 
 // ---------------------------------------------------------------------------
 //  CRC16 – CCITT (x^16 + x^12 + x^5 + 1)
@@ -40,6 +57,105 @@ void watchdog_check(void) {
     uint32_t current_tick = HAL_GetTick();
 
     if ((current_tick - watchdog_last_feed) > WATCHDOG_TIMEOUT_MS) {
-        watchdog_triggered = true;
+        if (!watchdog_triggered) {
+            watchdog_triggered = true;
+            // Force re-sync on timeout: whatever the host was mid-way through
+            // sending is stale, and resuming mid-packet would misframe.
+            sync_state = SYNC_SEARCHING;
+            rx_index = 0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Feedback packet: telemetry reply sent on the USB CDC IN endpoint. If the
+//  previous frame is still in flight this cycle's feedback is dropped - the
+//  host's read timeout already tolerates gaps, and blocking here would stall
+//  the USB interrupt.
+// ---------------------------------------------------------------------------
+static void send_feedback(void) {
+    uint8_t *tx_ptr = tx_buffer;
+    *tx_ptr++ = 0xAA;
+
+    // memcpy rather than a u16* cast: tx_buffer+1 is odd-aligned, and a
+    // misaligned u16 store is undefined behaviour even where Cortex-M33
+    // hardware would tolerate it.
+    for (uint8_t i = 0; i < 4; i++) {
+        uint16_t t = motors_tele[i];
+        memcpy(tx_ptr, &t, sizeof(t));
+        tx_ptr += sizeof(t);
+    }
+
+    size_t data_len = 9;
+
+    if (new_kiss_data) {
+        const float k[4] = { kiss_temp, kiss_volt, kiss_curr, kiss_consumption };
+        memcpy(tx_ptr, k, sizeof(k));
+        tx_ptr += sizeof(k);
+        data_len += sizeof(k);
+        new_kiss_data = false;
+    }
+
+    uint16_t crc = crc16(tx_buffer, data_len);
+    memcpy(tx_ptr, &crc, sizeof(crc));
+
+    usb_cdc_send(tx_buffer, (uint16_t)(data_len + 2));
+}
+
+// ---------------------------------------------------------------------------
+//  Full packet received (11 bytes in rx_buffer) - validate and apply it.
+// ---------------------------------------------------------------------------
+static void process_packet(void) {
+    MotorPacket *rx_packet = (MotorPacket *)rx_buffer;
+
+    if (rx_packet->sync != 0xAA) {
+        sync_state = SYNC_SEARCHING;
+        return;
+    }
+
+    if (rx_packet->crc != crc16(rx_buffer, 9)) {
+        sync_state = SYNC_SEARCHING;
+        return;
+    }
+
+    // Valid packet - feed the watchdog and apply the throttles.
+    watchdog_feed();
+
+    if (motor_1_value_pointer) *motor_1_value_pointer = rx_packet->m1;
+    if (motor_2_value_pointer) *motor_2_value_pointer = rx_packet->m2;
+    if (motor_3_value_pointer) *motor_3_value_pointer = rx_packet->m3;
+    if (motor_4_value_pointer) *motor_4_value_pointer = rx_packet->m4;
+
+    send_feedback();
+    // Stay SYNC_LOCKED: the next packet starts immediately.
+}
+
+// ---------------------------------------------------------------------------
+//  Byte-at-a-time entry points, called from the USB CDC receive interrupt.
+// ---------------------------------------------------------------------------
+bool serial_packet_in_progress(void) {
+    return sync_state == SYNC_LOCKED;
+}
+
+static void serial_process_rx_byte(uint8_t byte) {
+    if (sync_state == SYNC_SEARCHING) {
+        if (byte == 0xAA) {
+            rx_buffer[0] = 0xAA;
+            rx_index = 1;
+            sync_state = SYNC_LOCKED;
+        }
+        return;
+    }
+
+    rx_buffer[rx_index++] = byte;
+    if (rx_index >= 11) {
+        process_packet();
+        rx_index = 0;
+    }
+}
+
+void serial_process_rx_bytes(const uint8_t *buf, uint32_t len) {
+    for (uint32_t i = 0; i < len; i++) {
+        serial_process_rx_byte(buf[i]);
     }
 }

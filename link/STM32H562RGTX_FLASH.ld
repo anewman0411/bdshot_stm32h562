@@ -176,9 +176,19 @@ SECTIONS
      elsewhere. Placed last in this script (after the heap/stack overflow
      check) so its explicit high address doesn't perturb the location
      counter used by ._user_heap_stack's sizing. */
+  /* The two named subsections are listed explicitly, and first, so each one
+     has its own permanent address that a host-side tool can hardcode:
+       _estack + 0x00 = 0x2009FFE0  debug_test_variable  (.noinit.debug)
+       _estack + 0x04 = 0x2009FFE4  bootKey              (.noinit.bootkey)
+     Relying on the *(.noinit*) glob instead would make the order depend on
+     link order, so adding an unrelated no-init variable could silently move
+     bootKey out from under flash_dfu.sh. Keep these two entries in this
+     order; append new no-init variables after them, never before. */
   .noinit _estack (NOLOAD) :
   {
     . = ALIGN(4);
+    KEEP(*(.noinit.debug))
+    KEEP(*(.noinit.bootkey))
     *(.noinit)
     *(.noinit*)
     . = ALIGN(4);

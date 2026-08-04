@@ -61,6 +61,12 @@ defined in linker script */
 Reset_Handler:
   ldr   sp, =_estack    /* set stack pointer */
 
+/* Buttonless-DFU check. Must run here: before .data/.bss init (so the .noinit
+   bootKey is still intact) and before any peripheral is touched. Returns
+   normally unless a DFU request is pending, in which case it never returns.
+   See src/bootloader.c. */
+    bl  checkForBootLoaderRequest
+
 /* Copy the data segment initializers from flash to SRAM */
   movs	r1, #0
   b	LoopCopyDataInit

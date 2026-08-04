@@ -3,8 +3,9 @@
 uint32_t motors_rpm[MOTORS_COUNT] = {0};
 bool new_kiss_data = false;
 
-// Adam's debug variable
-volatile uint32_t debug_test_variable __attribute__((section(".noinit")));
+// Adam's debug variable. Pinned to .noinit.debug so the linker script gives it
+// a permanent address (0x2009FFE0) that "mdw" in the README can hardcode.
+volatile uint32_t debug_test_variable __attribute__((section(".noinit.debug")));
 
 // Watchdog timer for serial safety
 volatile uint32_t watchdog_last_feed = 0;

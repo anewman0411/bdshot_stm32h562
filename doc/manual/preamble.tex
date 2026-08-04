@@ -1,0 +1,180 @@
+% ---------------------------------------------------------------------------
+% Preamble: packages, colours, boxes, listing styles.
+% Split out of manual.tex so the body stays readable.
+% ---------------------------------------------------------------------------
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[english]{babel}
+
+\usepackage[
+  a4paper,
+  top=2.6cm, bottom=2.6cm, left=2.7cm, right=2.7cm,
+  headheight=15pt
+]{geometry}
+
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{tcolorbox}
+\usepackage{listings}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta, calc}
+\tcbuselibrary{skins, breakable}
+
+\usepackage[
+  colorlinks=true,
+  linkcolor=accent,
+  urlcolor=accent,
+  citecolor=accent,
+  pdftitle={BDShot on STM32H562 - User Manual},
+  pdfauthor={bdshot\_stm32h562},
+  bookmarksnumbered=true
+]{hyperref}
+
+% ---------------------------------------------------------------------------
+% Colours
+% ---------------------------------------------------------------------------
+\definecolor{accent}{HTML}{1F5FA9}
+\definecolor{accentdark}{HTML}{123A66}
+\definecolor{rulegrey}{HTML}{B8C0CC}
+\definecolor{codebg}{HTML}{F4F6F9}
+\definecolor{codeframe}{HTML}{D8DEE7}
+\definecolor{codekw}{HTML}{9B2393}
+\definecolor{codestr}{HTML}{2A7A2A}
+\definecolor{codecom}{HTML}{6E7781}
+
+\definecolor{dangerbg}{HTML}{FDECEC}
+\definecolor{dangerln}{HTML}{C0392B}
+\definecolor{warnbg}{HTML}{FEF6E7}
+\definecolor{warnln}{HTML}{C8860D}
+\definecolor{notebg}{HTML}{EEF4FC}
+\definecolor{noteln}{HTML}{1F5FA9}
+\definecolor{okbg}{HTML}{EDF7EE}
+\definecolor{okln}{HTML}{2E7D32}
+
+% ---------------------------------------------------------------------------
+% Inline code. \detokenize lets underscores through unescaped.
+% ---------------------------------------------------------------------------
+\newcommand{\code}[1]{%
+  \texttt{\small\detokenize{#1}}%
+}
+\newcommand{\pin}[1]{\textbf{\texttt{#1}}}
+
+% ---------------------------------------------------------------------------
+% Headers / footers
+% ---------------------------------------------------------------------------
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0pt}
+\fancyhead[L]{\small\textsc{BDShot on STM32H562}}
+\fancyhead[R]{\small\nouppercase{\leftmark}}
+\fancyfoot[C]{\small\thepage}
+
+\fancypagestyle{plain}{%
+  \fancyhf{}%
+  \renewcommand{\headrulewidth}{0pt}%
+  \fancyfoot[C]{\small\thepage}%
+}
+
+% ---------------------------------------------------------------------------
+% Section styling
+% ---------------------------------------------------------------------------
+\titleformat{\chapter}[display]
+  {\normalfont\huge\bfseries\color{accentdark}}
+  {\normalsize\textcolor{accent}{\MakeUppercase{\chaptertitlename} \thechapter}}
+  {6pt}{\Huge}
+\titlespacing*{\chapter}{0pt}{0pt}{28pt}
+
+\titleformat{\section}
+  {\normalfont\Large\bfseries\color{accentdark}}{\thesection}{0.8em}{}
+\titleformat{\subsection}
+  {\normalfont\large\bfseries\color{accentdark}}{\thesubsection}{0.8em}{}
+
+% ---------------------------------------------------------------------------
+% Listings
+% ---------------------------------------------------------------------------
+\lstdefinestyle{base}{
+  backgroundcolor=\color{codebg},
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{codekw}\bfseries,
+  stringstyle=\color{codestr},
+  commentstyle=\color{codecom}\itshape,
+  frame=single,
+  rulecolor=\color{codeframe},
+  framesep=6pt,
+  xleftmargin=10pt,
+  xrightmargin=4pt,
+  breaklines=true,
+  breakatwhitespace=false,
+  postbreak=\mbox{\textcolor{codecom}{$\hookrightarrow$}\space},
+  showstringspaces=false,
+  tabsize=4,
+  columns=fullflexible,
+  keepspaces=true,
+  upquote=true,
+}
+\lstset{style=base}
+
+\lstdefinestyle{shell}{style=base, language=bash,
+  morekeywords={cmake,make,openocd,dfu-util,sudo,apt,git,python,python3,arm-none-eabi-gcc,arm-none-eabi-nm,st-info,lsusb,dmesg,ls,cd,mkdir,pip}}
+\lstdefinestyle{c}{style=base, language=C}
+\lstdefinestyle{py}{style=base, language=Python}
+
+\newcommand{\shellfile}[1]{\lstset{style=shell}}
+
+% ---------------------------------------------------------------------------
+% Admonition boxes
+% ---------------------------------------------------------------------------
+\newtcolorbox{dangerbox}[1][Danger]{
+  breakable, enhanced, colback=dangerbg, colframe=dangerln,
+  boxrule=0pt, leftrule=3pt, arc=2pt, left=8pt, right=8pt, top=6pt, bottom=6pt,
+  fonttitle=\bfseries\sffamily, coltitle=dangerln,
+  attach boxed title to top left={yshift=-2mm, xshift=8pt},
+  boxed title style={colback=dangerbg, boxrule=0pt, arc=0pt},
+  title={#1}
+}
+\newtcolorbox{warnbox}[1][Caution]{
+  breakable, enhanced, colback=warnbg, colframe=warnln,
+  boxrule=0pt, leftrule=3pt, arc=2pt, left=8pt, right=8pt, top=6pt, bottom=6pt,
+  fonttitle=\bfseries\sffamily, coltitle=warnln,
+  attach boxed title to top left={yshift=-2mm, xshift=8pt},
+  boxed title style={colback=warnbg, boxrule=0pt, arc=0pt},
+  title={#1}
+}
+\newtcolorbox{notebox}[1][Note]{
+  breakable, enhanced, colback=notebg, colframe=noteln,
+  boxrule=0pt, leftrule=3pt, arc=2pt, left=8pt, right=8pt, top=6pt, bottom=6pt,
+  fonttitle=\bfseries\sffamily, coltitle=noteln,
+  attach boxed title to top left={yshift=-2mm, xshift=8pt},
+  boxed title style={colback=notebg, boxrule=0pt, arc=0pt},
+  title={#1}
+}
+\newtcolorbox{okbox}[1][Expected result]{
+  breakable, enhanced, colback=okbg, colframe=okln,
+  boxrule=0pt, leftrule=3pt, arc=2pt, left=8pt, right=8pt, top=6pt, bottom=6pt,
+  fonttitle=\bfseries\sffamily, coltitle=okln,
+  attach boxed title to top left={yshift=-2mm, xshift=8pt},
+  boxed title style={colback=okbg, boxrule=0pt, arc=0pt},
+  title={#1}
+}
+
+% ---------------------------------------------------------------------------
+% Table helpers
+% ---------------------------------------------------------------------------
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\renewcommand{\arraystretch}{1.25}
+
+\captionsetup{font=small, labelfont={bf,color=accentdark}}
