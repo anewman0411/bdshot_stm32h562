@@ -19,7 +19,7 @@ extern uint8_t motors_debug1[];
 extern uint8_t motors_debug2[];
 extern uint8_t motors_stress[];
 extern uint8_t motors_status[];
-extern uint8_t tx_buffer[32];
+extern uint8_t tx_buffer[64];
 extern bool new_kiss_data;
 extern float kiss_temp;
 extern float kiss_volt;

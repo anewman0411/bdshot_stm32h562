@@ -80,31 +80,67 @@ class SerialComm:
         packet = data + struct.pack('<H', crc)
         self.ser.write(packet)
 
+    # Wire format - see the header comment in src/serial.c.
+    #   short: 0xAA | tele1..4 (u16 LE) | EDT block (20 B) | crc16   = 31 B
+    #   long : short + temp,volt,curr,cons (f32 LE) | crc16          = 47 B
+    SHORT_LEN = 31
+    LONG_LEN = 47
+    EDT_OFF = 9          # EDT block starts right after the four tele words
+    EDT_LEN = 20         # 5 bytes x 4 motors
+
+    @staticmethod
+    def parse_edt(block):
+        """Decode the per-motor EDT block into a list of dicts, motors 1..4.
+
+        These are values the firmware latched from extended DShot frames. They
+        arrive far more rarely than eRPM frames, which is exactly why the board
+        latches them and sends the latest every packet rather than making the
+        host catch one live.
+        """
+        motors = []
+        for i in range(4):
+            temp, volt, curr, stress, status = block[i * 5:(i + 1) * 5]
+            motors.append({
+                "Temperature": temp,
+                "Voltage": volt * 0.25,   # EDT carries voltage in 0.25V steps
+                "Current": curr,
+                "Stress": stress,
+                "Status": status,
+            })
+        return motors
+
     def recv_feedback(self):
+        """Return ((tele1..4), kiss_or_None, edt_or_None), or (None, None, None).
+
+        Longest form is tested first so a long packet is never mis-read as a
+        short one that happens to be followed by float bytes.
+        """
         buffer = bytearray()
         while True:
             byte = self.ser.read(1)
             if not byte:
-                return None, None  # Timeout
+                return None, None, None  # Timeout
             buffer.append(byte[0])
-            if len(buffer) >= 27 and buffer[0] == 0xAA:
-                computed_crc = self.crc16(buffer[:25])
-                received_crc = struct.unpack('<H', buffer[25:27])[0]
-                if computed_crc == received_crc:
-                    # Valid long packet
-                    fm1, fm2, fm3, fm4 = struct.unpack('<HHHH', buffer[1:9])
-                    ktemp, kvolt, kcurr, kcons = struct.unpack('<ffff', buffer[9:25])
-                    kiss = (ktemp, kvolt, kcurr, kcons)
-                    return (fm1, fm2, fm3, fm4), kiss
-            if len(buffer) >= 11 and buffer[0] == 0xAA:
-                computed_crc = self.crc16(buffer[:9])
-                received_crc = struct.unpack('<H', buffer[9:11])[0]
-                if computed_crc == received_crc:
-                    # Valid short packet
-                    fm1, fm2, fm3, fm4 = struct.unpack('<HHHH', buffer[1:9])
-                    return (fm1, fm2, fm3, fm4), None
-            if len(buffer) > 27:
-                # Too long without sync: shift buffer by 1
+
+            if len(buffer) >= self.LONG_LEN and buffer[0] == 0xAA:
+                body = self.LONG_LEN - 2
+                if self.crc16(buffer[:body]) == struct.unpack(
+                        '<H', buffer[body:self.LONG_LEN])[0]:
+                    tele = struct.unpack('<HHHH', buffer[1:9])
+                    edt = self.parse_edt(buffer[self.EDT_OFF:self.EDT_OFF + self.EDT_LEN])
+                    kiss = struct.unpack('<ffff', buffer[29:45])
+                    return tele, kiss, edt
+
+            if len(buffer) >= self.SHORT_LEN and buffer[0] == 0xAA:
+                body = self.SHORT_LEN - 2
+                if self.crc16(buffer[:body]) == struct.unpack(
+                        '<H', buffer[body:self.SHORT_LEN])[0]:
+                    tele = struct.unpack('<HHHH', buffer[1:9])
+                    edt = self.parse_edt(buffer[self.EDT_OFF:self.EDT_OFF + self.EDT_LEN])
+                    return tele, None, edt
+
+            if len(buffer) > self.LONG_LEN:
+                # Slide the window: resync on the next plausible sync byte.
                 buffer = buffer[1:]
 
     def close(self):

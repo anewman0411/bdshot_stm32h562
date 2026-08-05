@@ -51,6 +51,7 @@ set(LD_flags "${MCU_flags} -specs=nano.specs -specs=nosys.specs  -T${linker_scri
 add_executable(${TARGET_ELF}
 src/bootloader.c
 src/usb_cdc.c
+src/fourway.c
 src/bdshot.c
 src/filters.c
 src/telemetry.c

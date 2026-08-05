@@ -14,13 +14,18 @@
 //  whose GUI/CLI in python/ this is wire-compatible with.
 //
 //    host -> board (11 bytes):  0xAA | m1 m2 m3 m4 (u16 LE) | crc16 over [0..8]
-//    board -> host (11 bytes):  0xAA | tele1..4  (u16 LE) | crc16 over [0..8]
-//    board -> host (27 bytes):  as above + temp,volt,curr,cons (f32 LE)
-//                               with crc16 over [0..24], sent when fresh KISS
+//    board -> host (31 bytes):  0xAA | tele1..4 (u16 LE) | EDT block (20 B)
+//                               | crc16 over [0..28]
+//    board -> host (47 bytes):  as above + temp,volt,curr,cons (f32 LE)
+//                               with crc16 over [0..44], sent when fresh KISS
 //                               telemetry is available
 //
+//  EDT block: 5 bytes per motor, motors 1..4 in order -
+//    temp (C) | volt (0.25V/LSB) | current (A) | stress | status
+//  These are latched per-field values, NOT the raw frame - see send_feedback().
+//
 //  The u16s sent back are the RAW DShot telemetry words, not decoded eRPM -
-//  python/serial_comm.py parse_telemetry() does the eRPM/EDT decode host-side.
+//  python/serial_comm.py parse_telemetry() does the eRPM decode host-side.
 // ---------------------------------------------------------------------------
 
 typedef enum {
@@ -86,7 +91,35 @@ static void send_feedback(void) {
         tx_ptr += sizeof(t);
     }
 
-    size_t data_len = 9;
+    /*
+     * Extended DShot Telemetry, 5 bytes per motor.
+     *
+     * These are LATCHED values, and that is the whole point. Previously the
+     * only per-motor data sent was motors_tele[] above - a snapshot of the most
+     * recent frame - and the host was left to decode whatever that happened to
+     * be. But eRPM frames arrive at roughly 1000/s and EDT frames at 1-3/s, so
+     * fewer than one feedback packet in a thousand carried an EDT frame at all.
+     * The firmware decoded temperature, voltage, current, stress and status
+     * perfectly well (telemetry.c) and then never sent them, so those GUI
+     * columns sat at 0 forever while RPM and eRPM updated live.
+     *
+     * Sent every packet, unconditionally: they are a handful of bytes and the
+     * host wants the latest value whenever it asks, not whenever a rare frame
+     * happens to land.
+     *
+     * Voltage goes out in its native 0.25V steps as a single byte rather than
+     * a float - that is the resolution EDT actually carries, so a float would
+     * be four bytes of false precision.
+     */
+    for (uint8_t i = 0; i < MOTORS_COUNT; i++) {
+        *tx_ptr++ = (uint8_t)motors_temp[i];
+        *tx_ptr++ = (uint8_t)(motors_volt[i] * 4.0f + 0.5f);   // 0.25V/LSB
+        *tx_ptr++ = (uint8_t)motors_curr[i];
+        *tx_ptr++ = motors_stress[i];
+        *tx_ptr++ = motors_status[i];
+    }
+
+    size_t data_len = 9 + (5 * MOTORS_COUNT);
 
     if (new_kiss_data) {
         const float k[4] = { kiss_temp, kiss_volt, kiss_curr, kiss_consumption };

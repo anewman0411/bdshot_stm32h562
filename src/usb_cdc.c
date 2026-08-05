@@ -2,6 +2,7 @@
 #include "usb_cdc.h"
 #include "bootloader.h"
 #include "serial.h"
+#include "fourway.h"
 
 
 /* ------------------------------------------------------------------ */
@@ -217,16 +218,32 @@ bool usb_cdc_ready(void)
     return data_ep_ready;
 }
 
+bool usb_cdc_tx_busy(void)
+{
+    return data_tx_busy;
+}
+
+/*
+ * len == 0 sends a zero-length packet, which is not a no-op: a bulk transfer
+ * whose length is an exact multiple of the 64-byte max packet size needs a ZLP
+ * to tell the host it has ended. The 4-way passthrough's DeviceRead replies hit
+ * that case, so this must be supported rather than rejected.
+ */
 bool usb_cdc_send(const uint8_t *data, uint16_t len)
 {
-    if (!data_ep_ready || data_tx_busy || data == NULL || len == 0U) {
+    if (!data_ep_ready || data_tx_busy) {
+        return false;
+    }
+    if (len != 0U && data == NULL) {
         return false;
     }
     if (len > EP_DATA_MAX_PACKET) {
         len = EP_DATA_MAX_PACKET;
     }
 
-    pma_write(PMA_EP2_TX, data, len);
+    if (len != 0U) {
+        pma_write(PMA_EP2_TX, data, len);
+    }
     USB_DRD_PMA_BUFF[EP_DATA].TXBD = ((uint32_t)len << 16) | PMA_EP2_TX;
     data_tx_busy = true;
     ep_set_stat_tx(EP_DATA, USB_EP_TX_VALID);
@@ -485,7 +502,9 @@ static void handle_data_out(void)
     static const char token[] = "DFU!";
     static uint8_t matched;
 
-    if (!serial_packet_in_progress()) {
+    /* Also suspended during 4-way passthrough: that stream is raw ESC firmware
+     * being flashed, which can contain any byte sequence at all. */
+    if (!serial_packet_in_progress() && !fourway_pending()) {
         for (uint16_t i = 0; i < n; i++) {
             const uint8_t c = ep_data_out_buf[i];
 
@@ -505,9 +524,10 @@ static void handle_data_out(void)
         matched = 0;
     }
 
-    /* Hand the same bytes to the 0xAA/CRC16 host-protocol parser, which
-     * applies motor commands and sends the telemetry reply. */
-    serial_process_rx_bytes(ep_data_out_buf, n);
+    /* Route through the passthrough layer, which peels off MSP / 4-way traffic
+     * from the configurator and hands anything else to the 0xAA/CRC16 motor
+     * protocol parser itself. */
+    link_rx(ep_data_out_buf, n);
 
     ep_set_stat_rx(EP_DATA, USB_EP_RX_VALID);
 }

@@ -110,17 +110,150 @@ The script tries each route into DFU in order - already in DFU, then the CDC tok
 
 **Unverified constant**: `SYSTEM_BOOTLOADER_ADDR` in [src/bootloader.h](src/bootloader.h) is `0x0BF97000`, taken from ST's [jump-to-bootloader article](https://community.st.com/t5/stm32-mcus/how-to-jump-to-system-bootloader-from-application-code-on-stm32/ta-p/49424) for the H563/H573 (the H562 shares that bootloader; it was only added to AN2606 in rev 63). It disagrees with this device's own CMSIS header, which puts system flash at `0x0BF80000` + 64K - a window ending at `0x0BF90000`. So run `./flash_dfu.sh --probe` once and confirm before relying on it. `checkForBootLoaderRequest()` validates the vector table it finds (initial SP in SRAM, reset vector a Thumb address in system flash) and falls through to a normal application boot if it looks wrong, so a bad address costs a boot, not a brick.
 
-## Host link (python GUI / CLI)
+## Wiring and first spin
 
-> **Propellers off** for anything below that commands a non-zero throttle.
+> ### PROPELLERS OFF
+> Every step below assumes bare motor bells, and none of them needs props fitted. Restrain the airframe too - four motors at even modest throttle will move an unsecured frame. Keep the battery disconnect within reach.
 
-The board enumerates as `0483:5741` on `/dev/ttyACM0`. Launch the GUI:
+### What you need
+
+4 ESCs, 4 motors, a LiPo, the board, and a **data** USB-C cable (charge-only cables power the board while the PC sees nothing at all).
+
+Set two things before wiring anything:
+
+- **Bidirectional DShot must be ENABLED in the ESC's own firmware** (BLHeli_S/Bluejay or AM32 configurator). The flight controller cannot switch this on remotely. If it is off, motors still spin but every eRPM reading stays 0.
+- **`ESE_BRAND` must match your ESC** in [src/global_constants.h](src/global_constants.h) - `1` for AM32, `0` for BLHeli_S. It selects the telemetry response bitrate.
+
+### Step 1 - ESC signal wires (battery disconnected)
+
+| Motor | ESC signal wire goes to |
+|-------|-------------------------|
+| 1     | **PA3** |
+| 2     | **PB0** |
+| 3     | **PB1** |
+| 4     | **PA2** |
+
+These are 3.3V signal lines. Never connect battery voltage to them.
+
+### Step 2 - Ground (one wire, and it is not optional)
+
+**Connect ground before signal, and disconnect it last.**
+
+Ground is not a fourth signal or a power connection - it is the shared *reference*. Voltage only exists as a difference between two points. When the MCU drives PA3 to 3.3V it means 3.3V relative to *its* ground; the ESC decides high-vs-low relative to *its* ground. With no shared reference those two can sit at arbitrary potentials and the ESC cannot interpret the signal at all - the usual symptom is motors twitching or ignoring commands while the ESCs beep normally.
+
+You need **one** wire, not four. On a real build all four ESC grounds are already common through the power distribution board:
+
+```
+battery -  --+-- ESC1 GND
+             +-- ESC2 GND     already common
+             +-- ESC3 GND     through the PDB
+             +-- ESC4 GND
+                   |
+                   +--------- one wire --------- board GND
+```
+
+Four separate returns is marginally better practice (one return path per signal, less crosstalk), but electrically one is enough.
+
+This matters most in exactly the bench setup below, where the board is powered from USB and the ESCs from the LiPo: until you connect their grounds, the two systems have **no electrical relationship whatsoever**.
+
+### Step 3 - Motors to ESCs
+
+Three phase wires per motor into the ESC's three outputs. Order does not matter electrically - swapping any two reverses rotation, which you correct in the ESC configurator, not by rewiring.
+
+### Step 4 - USB to the PC
+
+One USB-C cable, board to machine. Carries both the host link and firmware flashing.
+
+### Step 5 - Telemetry wire (optional, AM32 only)
+
+ESC 1 `TXD` -> **PC11**, for KISS telemetry (voltage, current, temperature, consumption). BLHeli_S has no KISS.
+
+The pad is selectable: `KISS_RX_PIN` in [src/global_constants.h](src/global_constants.h) chooses PC11 (default) or PB11, both USART3_RX on AF7. PC11 is the default because PB11 is the debug console's RX pin - putting telemetry on PC11 leaves the console fully usable at the same time, which the old PB11 default made impossible.
+
+### Step 6 - Verify the link BEFORE connecting the battery
+
+With the ESCs still unpowered:
+
+```bash
+lsusb | grep 0483
+ls /dev/ttyACM*
+```
+
+Expected:
+
+```
+Bus 001 Device 052: ID 0483:5741 STMicroelectronics H562 DFU VCP
+/dev/ttyACM0
+```
+
+If nothing appears, stop and fix that first - see [Troubleshooting](#troubleshooting).
+
+### Step 7 - Connect the battery
+
+Props off, frame restrained, disconnect within reach. Plug the LiPo into the PDB/ESCs. You should hear the ESCs' arming beeps - the firmware sends about one second of zero throttle at boot, which is what arms most ESCs.
+
+**Motors will not spin yet.** `BENCH_THROTTLE_TEST` is disabled by default, so throttle stays at 0 until the host commands it. That is intentional.
+
+### Step 8 - Spin the motors
 
 ```bash
 cd python && python main.py
 ```
 
-`python/serial_comm.py` auto-detects the board by VID:PID, so the `serial_port` line in `config.cfg` is only a fallback.
+1. Press **ARM** - sends throttle `0` (`arm_motor` in `config.cfg`). ESCs arm and idle.
+2. Set the value box low. It defaults to **100**, just above the DShot minimum of 48.
+3. Press **Send**.
+
+Work up in small steps - 100, 200, 300 - watching eRPM populate in the live values table.
+
+**DISARM** sends 40, which is below the throttle floor, so the motors stop.
+
+| DShot value | Meaning |
+|-------------|---------|
+| 0           | Disarmed / no command |
+| 1-47        | Special commands (beep, direction, save settings) |
+| **48**      | **Minimum throttle** - motors just begin turning |
+| 2047        | Full throttle |
+
+### Shutdown order
+
+DISARM in the GUI, then disconnect the battery, then USB and signal wires.
+
+### Built-in safety behaviour
+
+- **Watchdog, 500ms** (`WATCHDOG_TIMEOUT_MS`). If the GUI closes, the cable is pulled, or the PC sleeps, all four motors disarm automatically. Closing the GUI is a valid emergency stop.
+- `quitting_disarm = True` in `config.cfg` disarms on exit.
+- Any packet failing CRC is discarded, so a corrupted throttle value is never applied.
+
+### If the motors do not spin
+
+| Symptom | Check |
+|---------|-------|
+| No beeps when the battery is connected | ESC power wiring, battery charge |
+| Beeps, but no response to throttle | Common ground (Step 2); signal on the correct pin |
+| Spins, but eRPM stays 0 | Bidirectional DShot not enabled in the ESC firmware, or `ESE_BRAND` mismatch |
+| Erratic or stuttering | Unverified bit-bang timing - scope PA3, see [doc/manual/manual.pdf](doc/manual/manual.pdf) Ch. 9 |
+| Nothing at all | Is the firmware even running? Check `debug_test_variable` (below) |
+
+> **Two open caveats.** The DShot bit timing in this port is *computed, not measured* - verify it on a scope before trusting that commanded throttle equals applied throttle. And the telemetry decode path has never been exercised against real ESCs, so eRPM readings are unproven.
+
+## Host link (python GUI / CLI)
+
+The board enumerates as `0483:5741` on `/dev/ttyACM0`. `python/serial_comm.py` auto-detects it by VID:PID, so the `serial_port` line in `config.cfg` is only a fallback.
+
+### Driving it from your own code
+
+```python
+from serial_comm import SerialComm, find_bdshot_port
+
+c = SerialComm(find_bdshot_port(), 921600, timeout=0.2)
+c.send_motors(0, 0, 0, 0)          # 0 = disarmed
+tele, kiss = c.recv_feedback()
+print(tele, kiss)
+c.close()
+```
+
+On a board with no ESCs attached this prints `(0, 0, 0, 0) None` - no telemetry response, so the short packet form is used. That is a good end-to-end check of the link.
 
 ### Wire protocol
 
@@ -129,12 +262,14 @@ cd python && python main.py
 | Direction | Bytes | Layout |
 |-----------|-------|--------|
 | host to board | 11 | `0xAA` \| `m1 m2 m3 m4` (u16 LE, 0-2047) \| CRC16 over `[0..8]` |
-| board to host | 11 | `0xAA` \| `tele1..4` (u16 LE) \| CRC16 over `[0..8]` |
-| board to host | 27 | as above + `temp, volt, curr, cons` (f32 LE) \| CRC16 over `[0..24]` |
+| board to host | 31 | `0xAA` \| `tele1..4` (u16 LE) \| EDT block (20 B) \| CRC16 over `[0..28]` |
+| board to host | 47 | as above + `temp, volt, curr, cons` (f32 LE) \| CRC16 over `[0..44]` |
 
 CRC16 is CCITT (poly `0x1021`, init `0xFFFF`). The 27-byte form is sent whenever fresh KISS telemetry is available, the 11-byte form otherwise.
 
-The `tele` words are the **raw DShot telemetry values**, not decoded eRPM - `parse_telemetry()` in `serial_comm.py` does the eRPM/EDT decode host-side.
+The `tele` words are the **raw DShot telemetry values**, not decoded eRPM - `parse_telemetry()` in `serial_comm.py` does the eRPM decode host-side.
+
+The **EDT block** is 5 bytes per motor, motors 1-4 in order: `temp` (C), `volt` (0.25V/LSB), `current` (A), `stress`, `status`. These are values the firmware *latched* from extended DShot frames, not the raw frame. They have to be latched: eRPM frames arrive ~1000x more often than EDT frames, so a host decoding only the newest raw frame sees an EDT value in well under 1% of packets - which is why those GUI columns used to read 0 forever. EDT itself is switched on at boot with DShot command 13 (`EDT_ENABLE_REPEATS` in `global_constants.h`); an ESC that never receives it sends eRPM only.
 
 Every valid packet feeds the watchdog. If the host stops sending for `WATCHDOG_TIMEOUT_MS` (500 ms), all four motors are disarmed automatically.
 
@@ -153,7 +288,7 @@ For scope work with no PC app, enable `BENCH_THROTTLE_TEST` in [src/main.c](src/
 Set in [src/global_constants.h](src/global_constants.h):
 - `DSHOT_MODE 600` (DShot300 also supported by the bit-banging timing tables; 150/1200 are not enabled)
 - `BDSHOT 1` (bidirectional telemetry enabled)
-- `ESC_BRAND` selects AM32 vs BLHeli_S bitrate-multiplier tuning
+- `ESE_BRAND` selects AM32 (`1`) vs BLHeli_S (`0`) bitrate-multiplier tuning. Note the spelling - the constant really is `ESE_BRAND`, not `ESC_BRAND`; it is a typo in the original source that the code depends on, so `#if ESC_BRAND` would silently evaluate false.
 - Bit-bang timing (`DSHOT_BB_1_LENGTH`/`DSHOT_BB_0_LENGTH`) is carried over from the F405 build's **measured** (scope) duty cycle, re-derived for this MCU's 400-tick (240MHz) DShot600 bit period instead of F405's 140-tick (168MHz) one. Treat it as a starting point - verify/retune with a scope during bring-up, same as the F405 build required.
 
 ## Clock Configuration
@@ -173,11 +308,32 @@ SYSCLK is 240MHz, not the H562's 250MHz max, because 240,000,000 divides evenly 
 | 3     | PB1           | GPDMA1 Ch1 / TIM8_CH1 (GPIOB) |
 | 4     | PA2           | GPDMA1 Ch0 / TIM1_CH1 (GPIOA) |
 
+Plus **one ground wire** between the ESC/PDB ground and board `GND` - see [Step 2](#step-2---ground-one-wire-and-it-is-not-optional) for why it is mandatory.
+
+Note the pairing: motors 1 and 4 are both GPIOA on GPDMA1 Ch0, motors 2 and 3 are both GPIOB on Ch1. Each channel writes a whole port at once, so the pairs update together.
+
 ### KISS Telemetry RX - Only for AM32 ESC (BLHeli_S does not have KISS)
 
 | AM32 pin | STM32H562 Pin      |
 |----------|--------------------|
-| TXD      | PB11 (USART3 RX)   |
+| TXD      | PC11 (USART3 RX)   |
+
+Selectable via `KISS_RX_PIN` - PC11 (default) or PB11, both USART3_RX on AF7.
+Everything downstream is identical either way: same USART3, same baud, same
+GPDMA1 Channel 2 and request selector, same parser. `kiss_diag.py` reads the
+selection back from the board and labels its output with the pin actually in
+use, so it cannot mislead you after a change.
+
+The ESC only transmits on this pad when it receives a DShot frame with the
+telemetry request bit set - it never sends unprompted. `kiss_request_telemetry()`
+raises that bit on the next frame for one motor at ~33Hz, and the reply is a
+10-byte KISS packet at 115200 8N1 (temperature, voltage, current, consumption,
+eRPM, CRC8). Only ESC 1 is asked, because only its `TXD` is wired.
+
+If all four values read 0 in the GUI, run `python3 python/kiss_diag.py` - it
+reads the firmware's frame/CRC counters and a telemetry-pin line probe over USB and tells
+you whether the ESC is silent, the wire is wrong, or frames are arriving but
+failing CRC.
 
 ### USB (host link + DFU flashing)
 
@@ -196,6 +352,37 @@ Configured as AF10 in `usb_cdc.c`. Both the `python/` host link and `./flash_dfu
 | GND          | GND               |
 
 **Note**: Connect FTDI RX -> STM32 PB10 (TX). Debug prints go out at 115200 (`DEBUG_SERIAL_BAUD_RATE`). This is optional now that the USB link works, but it is still the only console that survives a USB failure.
+
+## Troubleshooting
+
+### Is the firmware running at all?
+
+`main.c` writes checkpoints to `debug_test_variable` at a fixed RAM address - see [Checking firmware progress without a debugger session](#checking-firmware-progress-without-a-debugger-session). `1` = reached `main()`, `2` = passed `setup()`, `3` = running the main loop. A `1` that never advances almost always means the PLL is hanging - see the errata note under [Clock Configuration](#clock-configuration).
+
+### The PC does not see the board
+
+```bash
+lsusb
+ls /dev/ttyACM*
+sudo dmesg | tail -20
+```
+
+| Symptom | Cause |
+|---------|-------|
+| `lsusb` shows nothing new | Charge-only cable, dock/hub in the way, or a dead port. Use a known data cable, straight into the machine. |
+| Nothing even with BOOT0 held | The USB-C connector may not be wired to PA11/PA12 on your board. The ROM bootloader needs no firmware, so if BOOT0 produces nothing, the fault is hardware. |
+| `device descriptor read/64, error -71` | The chip is enumerating but its replies are wrong - a firmware bug, not a cable fault. |
+| Enumerates but no `/dev/ttyACM*` | Descriptors rejected; check `dmesg` for the specific complaint. |
+
+**An empty `lsusb` proves less than you would think.** Firmware with no USB support can never appear as *anything* - enumeration requires the chip to actively answer the host. So "nothing appears" does not distinguish a wiring fault from a firmware fault. To separate them, hold BOOT0 and tap RESET: the ROM bootloader's USB stack is in silicon, so if `0483:df11` shows up, the hardware is fine.
+
+### `flash_dfu.sh` asks for a BOOT0 press
+
+It found no DFU device, no CDC port and no ST-Link. Almost always nothing is actually connected to the PC - check `lsusb` first. Otherwise the running firmware predates USB CDC support and cannot be asked remotely; flash once via [First flash / recovery](#first-flash--recovery-st-link--openocd) and it will work thereafter.
+
+### Motors and telemetry
+
+See [If the motors do not spin](#if-the-motors-do-not-spin) in the wiring walkthrough.
 
 ## Features
 

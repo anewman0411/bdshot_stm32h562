@@ -3,6 +3,8 @@
 #include "global_variables.h"
 #include "bdshot.h"
 #include "telemetry.h" // Added for telemetry processing
+#include "kiss_telemetry.h" // For the pending DShot telemetry-bit request
+#include "timer.h" // For get_global_time (bounded waits)
 #include <string.h> // For memcpy
 
 
@@ -121,10 +123,77 @@ void GPDMA1_Channel1_IRQHandler(void)
     if (GPDMA1_Channel1->CSR & DMA_CSR_ULEF) GPDMA1_Channel1->CFCR |= DMA_CFCR_ULEF;
 }
 
+// Set only while send_dshot_command_all() is running - see update_motors().
+static volatile bool force_telem_bit = false;
+
+/*
+ * Send a DShot special command to all four motors.
+ *
+ * Commands live in the 1..47 range of the same 11-bit field as throttle, which
+ * is why anything below 48 is not a throttle. Two things make a command stick,
+ * and the ESC ignores it without them: the telemetry request bit must be set,
+ * and the command must be repeated - the EDT spec asks for at least 6 of
+ * command 13 in a row, so callers should pass a comfortable margin.
+ *
+ * Throttle is forced to the command value here and restored on exit, so this
+ * must only run with the motors disarmed. Each repeat waits for the BDShot
+ * cycle (bounded) and then leaves a 1ms gap, matching the disarm loop in
+ * main() that this sits next to.
+ */
+void send_dshot_command_all(uint16_t command, uint8_t repeats)
+{
+    if (command == 0 || command > 47) return;   // not a command value
+    if (!motor_1_value_pointer || !motor_2_value_pointer
+        || !motor_3_value_pointer || !motor_4_value_pointer) return;
+
+    const uint16_t saved_1 = *motor_1_value_pointer;
+    const uint16_t saved_2 = *motor_2_value_pointer;
+    const uint16_t saved_3 = *motor_3_value_pointer;
+    const uint16_t saved_4 = *motor_4_value_pointer;
+
+    *motor_1_value_pointer = command;
+    *motor_2_value_pointer = command;
+    *motor_3_value_pointer = command;
+    *motor_4_value_pointer = command;
+    force_telem_bit = true;
+
+    for (uint8_t i = 0; i < repeats; i++) {
+        update_motors();
+        uint64_t t0 = get_global_time();
+        while (!(motors_ready_1 && motors_ready_2)) {
+            if (get_global_time() - t0 > 10000) break;   // 10 ms cap per cycle
+        }
+        delay_micro(1000);
+    }
+
+    force_telem_bit = false;
+
+    *motor_1_value_pointer = saved_1;
+    *motor_2_value_pointer = saved_2;
+    *motor_3_value_pointer = saved_3;
+    *motor_4_value_pointer = saved_4;
+}
+
 void update_motors()
 {
-    // NEW: Wait for previous transaction to complete
-    while (!motors_ready_1 || !motors_ready_2);
+    /*
+     * Wait for the previous transaction to complete - BOUNDED.
+     *
+     * This was an unbounded spin, which made a single missed BDShot cycle
+     * permanent and fatal: if either channel's response capture never
+     * completed, its motors_ready flag never got set and this loop never
+     * exited. That took down everything the main loop drives - DShot output,
+     * host feedback, and the DFU-entry poll, so ./flash_dfu.sh could not even
+     * recover the board and it needed a BOOT0 tap.
+     *
+     * The caller in main() already caps its own wait at 10ms; match it here so
+     * a lost cycle costs one frame and the system carries on. The flags are
+     * cleared unconditionally below either way, so the next cycle starts clean.
+     */
+    uint64_t t_wait = get_global_time();
+    while (!motors_ready_1 || !motors_ready_2) {
+        if (get_global_time() - t_wait > 10000) break;   // 10 ms
+    }
     motors_ready_1 = false;
     motors_ready_2 = false;
 
@@ -133,10 +202,26 @@ void update_motors()
     process_telemetry();
 #endif
 
-    fill_bb_buffer(prepare_package(*motor_1_value_pointer, DSHOT_TELEMETRY_BIT),
-                   prepare_package(*motor_2_value_pointer, DSHOT_TELEMETRY_BIT),
-                   prepare_package(*motor_3_value_pointer, DSHOT_TELEMETRY_BIT),
-                   prepare_package(*motor_4_value_pointer, DSHOT_TELEMETRY_BIT));
+    // KISS telemetry is requested by setting the DShot telemetry bit, and that
+    // bit is the only way to ask for it - an ESC that never sees it never
+    // transmits on its telemetry pad. Consumed here so the bit is raised on
+    // exactly one frame per request, matching Betaflight's esc_sensor. The
+    // eRPM response on the signal wire is unaffected either way: bidirectional
+    // DShot sends that back regardless of the request bit.
+    //
+    // force_telem_bit overrides all of that while a DShot command is being
+    // sent: commands are only honoured when the telemetry bit is set on every
+    // repeat. See send_dshot_command_all().
+    const uint8_t telem_req = kiss_consume_telemetry_request();
+    const bool t1 = force_telem_bit || DSHOT_TELEMETRY_BIT || (telem_req & (1u << 0));
+    const bool t2 = force_telem_bit || DSHOT_TELEMETRY_BIT || (telem_req & (1u << 1));
+    const bool t3 = force_telem_bit || DSHOT_TELEMETRY_BIT || (telem_req & (1u << 2));
+    const bool t4 = force_telem_bit || DSHOT_TELEMETRY_BIT || (telem_req & (1u << 3));
+
+    fill_bb_buffer(prepare_package(*motor_1_value_pointer, t1),
+                   prepare_package(*motor_2_value_pointer, t2),
+                   prepare_package(*motor_3_value_pointer, t3),
+                   prepare_package(*motor_4_value_pointer, t4));
 
 #if BDSHOT
     bdshot_reception_1 = true;

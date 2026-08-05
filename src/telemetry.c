@@ -4,6 +4,12 @@
 #include "global_variables.h"
 #include "filters.h" // For filter functions
 
+// Frame-type counters - see telemetry.h.
+uint32_t erpm_frames_total = 0;
+uint32_t edt_frames_total = 0;
+uint32_t edt_frames_by_type[8] = {0};
+uint32_t bdshot_crc_fail_total = 0;
+
 static uint32_t get_BDshot_response(uint32_t raw_buffer[], const uint8_t motor_shift);
 static void read_BDshot_response(uint32_t value, uint8_t motor);
 static bool BDshot_check_checksum(uint16_t value);
@@ -111,6 +117,7 @@ static void read_BDshot_response(uint32_t value, uint8_t motor)
         motors_tele[motor - 1] = data;
 
         if (is_erpm) {
+            erpm_frames_total++;
             // eRPM frame: decode period, eRPM, RPM
             uint32_t period = mant << exp;
             uint32_t raw_erpm = (period != 0) ? 60000000UL / period : 0;
@@ -164,6 +171,8 @@ static void read_BDshot_response(uint32_t value, uint8_t motor)
 #endif
 
         } else {
+            edt_frames_total++;
+            edt_frames_by_type[exp & 0x07]++;
             // EDT frame: update specific buffer based on exp (prefix)
             uint8_t edt_value = mant & 0xFF; // 8-bit value (doc range 0-255)
             switch (exp) {
@@ -182,6 +191,7 @@ static void read_BDshot_response(uint32_t value, uint8_t motor)
     }
     else
     {
+        bdshot_crc_fail_total++;
         motors_error[motor - 1] = 0.9 * motors_error[motor - 1] + 10; // increase motor error
     }
 }

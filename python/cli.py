@@ -55,13 +55,18 @@ def run_cli(config: Config):
             ser.send_motors(120, 120, 120, 120)
             feedback = ser.recv_feedback()
             if feedback[0]:
-                motors, kiss = feedback
+                motors, kiss, edt = feedback
                 if kiss:
                     ktemp, kvolt, kcurr, kcons = kiss
                     kiss_data["Temperature"] = ktemp
                     kiss_data["Voltage"] = kvolt
                     kiss_data["Current"] = kcurr
                     kiss_data["Consumption"] = kcons
+
+                # Latched per-motor EDT fields, present in every packet.
+                if edt:
+                    for i, fields in enumerate(edt):
+                        motor_data[i].update(fields)
 
                 for i, fm in enumerate(motors):
                     result = SerialComm.parse_telemetry(fm, config.poles)

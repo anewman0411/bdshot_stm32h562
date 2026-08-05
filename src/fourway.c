@@ -16,12 +16,14 @@
  *      on behalf of the configurator until it sends "interface exit".
  */
 
-#include "stm32f4xx.h"
+#include "stm32h5xx.h"
 #include "fourway.h"
 #include "serial.h"        // serial_process_rx_bytes (normal motor protocol)
 #include "setup.h"         // USART3_SendString (debug trace on PB10)
-#include "usb_device.h"
-#include "usbd_cdc.h"
+#include "usb_cdc.h"       // bare-metal CDC driver (replaces ST's middleware)
+#include "timer.h"         // get_global_time()
+#include "kiss_telemetry.h" // diagnostic counters for MSP_KISS_DIAG
+#include "telemetry.h"      // BDShot frame counters for MSP_EDT_DIAG
 #include <string.h>
 
 // Debug tracing over the USART3 debug port (PB10 TX, 115200 8N1). Connect an
@@ -54,7 +56,7 @@ static void dbg(const char *s) { (void)s; }
 static void dbg_hex(const char *label, uint8_t v) { (void)label; (void)v; }
 #endif
 
-extern USBD_HandleTypeDef hUsbDeviceFS;
+/* ST middleware handle removed - this build uses src/usb_cdc.c instead. */
 
 // ===========================================================================
 //  Timing helpers (built on bdshot's TIM5 microsecond clock)
@@ -162,10 +164,22 @@ static void wbyte(uint8_t b) { if (txlen < sizeof(txbuf)) txbuf[txlen++] = b; }
 
 static void cdc_wait_tx_free(void)
 {
-    USBD_CDC_HandleTypeDef *h = (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassData;
     uint32_t start = millis_();
-    while (h && h->TxState) {
+    while (usb_cdc_tx_busy()) {
         if (millis_() - start > 50u) break;   // don't wedge if host stopped reading
+    }
+}
+
+// One packet out, with the same bounded wait as above so a host that has
+// stopped reading cannot wedge the passthrough.
+static void cdc_send_packet(const uint8_t *p, uint16_t n)
+{
+    cdc_wait_tx_free();
+    if (!usb_cdc_send(p, n)) {
+        // Link not configured, or still busy after the timeout above. Dropping
+        // is correct here: the configurator retries, and blocking forever would
+        // strand the board in passthrough with DShot stopped.
+        return;
     }
 }
 
@@ -185,9 +199,7 @@ static void cdc_wait_tx_free(void)
 static void wsend(bool wait_after)
 {
     if (!wait_after) {
-        cdc_wait_tx_free();
-        USBD_CDC_SetTxBuffer(&hUsbDeviceFS, txbuf, txlen);
-        USBD_CDC_TransmitPacket(&hUsbDeviceFS);
+        cdc_send_packet(txbuf, txlen);
         return;
     }
 
@@ -195,17 +207,14 @@ static void wsend(bool wait_after)
     do {
         uint16_t chunk = txlen - off;
         if (chunk > USB_FS_MPS) chunk = USB_FS_MPS;
-        cdc_wait_tx_free();
-        USBD_CDC_SetTxBuffer(&hUsbDeviceFS, &txbuf[off], chunk);
-        USBD_CDC_TransmitPacket(&hUsbDeviceFS);
+        cdc_send_packet(&txbuf[off], chunk);
         off += chunk;
     } while (off < txlen);
 
     cdc_wait_tx_free();   // let the last data packet drain before reusing txbuf
 
     if (txlen != 0 && (txlen % USB_FS_MPS) == 0) {
-        USBD_CDC_SetTxBuffer(&hUsbDeviceFS, txbuf, 0);   // ZLP terminates the transfer
-        USBD_CDC_TransmitPacket(&hUsbDeviceFS);
+        cdc_send_packet(txbuf, 0);   // ZLP terminates the transfer
         cdc_wait_tx_free();
     }
 }
@@ -1002,6 +1011,11 @@ static void esc4wayProcess(void)
 #define MSP_UID               160
 #define MSP_SET_MOTOR         214
 #define MSP_SET_PASSTHROUGH   245
+// Project-specific: KISS telemetry diagnostic counters. 0xFA is outside the
+// range any configurator uses, so it cannot collide with a real MSP command.
+#define MSP_KISS_DIAG         250
+#define MSP_KISS_RAW          251
+#define MSP_EDT_DIAG          252
 
 static volatile bool s_run_fourway = false;
 
@@ -1023,7 +1037,10 @@ static void msp_reply(uint8_t cmd, const uint8_t *data, uint8_t len)
 static void msp_handle(uint8_t cmd, const uint8_t *payload, uint8_t plen)
 {
     (void)payload; (void)plen;
-    uint8_t buf[26];
+    // Must be >= the largest reply built below. MSP_KISS_DIAG returns nine u32
+    // counters (36 bytes); this was 26 and silently smashed the stack when that
+    // command was added, which crashed the board on every diagnostic query.
+    uint8_t buf[64];
 
     switch (cmd) {
     case MSP_API_VERSION:
@@ -1044,7 +1061,10 @@ static void msp_handle(uint8_t cmd, const uint8_t *payload, uint8_t plen)
         break;
 
     case MSP_BOARD_INFO:
-        memcpy(buf, "S405", 4);   // board identifier
+        // Board identifier - cosmetic, just what the configurator displays.
+        // Was "S405" (carried over from the F405 build); corrected so it does
+        // not claim to be an F4 board.
+        memcpy(buf, "SH56", 4);
         buf[4] = 0; buf[5] = 0;   // hardware revision (u16)
         buf[6] = 0;               // 0 == FC
         msp_reply(cmd, buf, 7);
@@ -1058,7 +1078,11 @@ static void msp_handle(uint8_t cmd, const uint8_t *payload, uint8_t plen)
         break;
 
     case MSP_UID: {
-        const uint32_t *uid = (const uint32_t *)0x1FFF7A10;   // STM32F4 96-bit UID
+        // 96-bit unique device ID. UID_BASE is 0x08FFF800 on the H5 - the F405
+        // original read 0x1FFF7A10, which is unmapped on this part and would
+        // BusFault as soon as the configurator issued MSP_UID during its
+        // identification handshake.
+        const uint32_t *uid = (const uint32_t *)UID_BASE;
         memcpy(buf + 0, &uid[0], 4);
         memcpy(buf + 4, &uid[1], 4);
         memcpy(buf + 8, &uid[2], 4);
@@ -1100,6 +1124,52 @@ static void msp_handle(uint8_t cmd, const uint8_t *payload, uint8_t plen)
         msp_reply(cmd, buf, 1);
         s_run_fourway = true;     // main loop will take over via fourway_run()
         break;
+
+    // Project-specific diagnostic: three u32 counters, little-endian.
+    // Lets "the GUI shows zero telemetry" be diagnosed over the USB link alone.
+    case MSP_KISS_DIAG: {
+        const uint32_t c[14] = {
+            kiss_dma_irq_count, kiss_rx_ok_count, kiss_crc_fail_count,
+            kiss_probe_edges,   kiss_probe_high,  kiss_probe_total,
+            (kiss_probe_port << 12) | (kiss_probe_moder << 8)
+                | (kiss_probe_pupd << 4) | kiss_probe_afr,
+            kiss_probe_gpio_high, kiss_probe_gpio_total,
+            kiss_probe_ctrl_high, kiss_probe_moder2,
+            kiss_probe_drive_high, kiss_probe_drive_total,
+            kiss_idle_resync_count
+        };
+        memcpy(buf, c, sizeof(c));
+        msp_reply(cmd, buf, sizeof(c));
+        // Ask the main loop to re-sample PB11; the result is returned by the
+        // NEXT query. Sampling here would mean 60 ms inside the USB interrupt.
+        kiss_probe_request = true;
+        break;
+    }
+
+    // The last CRC-passing telemetry frame, verbatim and unscaled. Lets a
+    // suspect decoded value be attributed to the ESC or to our parsing without
+    // guessing from the scaled number.
+    case MSP_KISS_RAW:
+        memcpy(buf, kiss_last_good_frame, 10);
+        msp_reply(cmd, buf, 10);
+        break;
+
+    /*
+     * BDShot frame-type counts. Answers the one question the GUI cannot: is the
+     * ESC actually sending extended frames? erpm climbing with edt stuck at 0
+     * means the ESC only ever sends eRPM - either it has no EDT support, or it
+     * never accepted command 13.
+     */
+    case MSP_EDT_DIAG: {
+        uint32_t d[11];
+        d[0] = erpm_frames_total;
+        d[1] = edt_frames_total;
+        d[2] = bdshot_crc_fail_total;
+        for (uint8_t i = 0; i < 8; i++) d[3 + i] = edt_frames_by_type[i];
+        memcpy(buf, d, sizeof(d));
+        msp_reply(cmd, buf, sizeof(d));
+        break;
+    }
 
     default:
         msp_reply(cmd, buf, 0);   // empty ack so the configurator doesn't stall

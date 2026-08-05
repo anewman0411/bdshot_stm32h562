@@ -35,6 +35,26 @@
 #define SERIAL_BAUD_RATE 921600 //921600
 #define DEBUG_SERIAL_BAUD_RATE 115200 // Debug serial baud rate
 
+/*
+ * Which pad the ESC's telemetry wire lands on.
+ *
+ * USART3_RX is available on PB11 and PC11, both AF7, and everything downstream
+ * is identical either way: same USART3, same baud, same GPDMA1 Channel 2 and
+ * request selector, same parser. Only the GPIO configuration differs, so this
+ * is purely a wiring choice.
+ *
+ * Default is PC11. PB11 is the other half of the USART3 debug console pair
+ * (PB10 TX / PB11 RX), so using PC11 also frees the console to be used at the
+ * same time as telemetry - previously the two contended for PB11 and you could
+ * only have one.
+ *
+ * If you select PB11, move the wire back and re-run python/kiss_diag.py; the
+ * line probe follows this setting and reports whichever pin is selected.
+ */
+#define KISS_RX_ON_PB11 0
+#define KISS_RX_ON_PC11 1
+#define KISS_RX_PIN KISS_RX_ON_PC11
+
 // Watchdog timeout safety
 #define WATCHDOG_TIMEOUT_MS 500  // 500ms watchdog timeout
 
@@ -49,7 +69,33 @@
 #define DSHOT_PWM_FRAME_LENGTH 35
 #define DSHOT_1_LENGTH 26
 #define DSHOT_0_LENGTH 13
-#define DSHOT_TELEMETRY_BIT 0 // position of telemetry bit in Dshot frame (0 - no telemetry, 1 - telemetry requested)
+// Baseline state of the DShot telemetry request bit. Leave at 0: KISS
+// telemetry is requested on demand by kiss_request_telemetry(), which raises
+// the bit for a single frame (see kiss_telemetry.c). Setting this to 1 asks
+// every ESC for telemetry on every frame instead, which floods the shared
+// telemetry wire - only useful for scoping the request bit itself.
+#define DSHOT_TELEMETRY_BIT 0
+
+// DShot special commands (values 1..47 of the throttle field).
+#define DSHOT_CMD_EXTENDED_TELEMETRY_ENABLE  13
+#define DSHOT_CMD_EXTENDED_TELEMETRY_DISABLE 14
+
+/*
+ * How many times to repeat the EDT enable command at startup.
+ *
+ * EDT is what fills the per-motor temperature / voltage / current columns in
+ * the GUI - they arrive as extended frames on the DShot signal wire, mixed in
+ * with the eRPM frames. The ESC sends NONE of them until it receives command
+ * 13; the spec requires at least 6 in succession, and 10 leaves margin for a
+ * frame lost during startup. Without this the decode in telemetry.c is
+ * correct but starved, and those columns read 0 forever.
+ */
+#define EDT_ENABLE_REPEATS 10
+
+// How often to re-attempt the EDT enable while no extended frame has ever
+// been seen. The ESCs are usually powered after the board on a bench rig,
+// so the startup attempt is normally sent into thin air - see main.c.
+#define EDT_RETRY_INTERVAL_US 3000000ULL   // 3 s
 
 #if defined(BIT_BANGING_V1)
 #define DSHOT_BB_BUFFER_LENGTH 19  // 16 bits of Dshot and 2 for clearing - used when bit-banging dshot used

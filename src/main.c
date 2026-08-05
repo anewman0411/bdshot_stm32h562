@@ -9,6 +9,8 @@
 #include "kiss_telemetry.h"
 #include "usb_cdc.h"
 #include "bootloader.h"
+#include "fourway.h"
+#include "telemetry.h"   // EDT frame counters drive the enable retry
 #include <string.h>
 
 // Bench-only: ramps a fixed test throttle so the DShot/BDShot output and
@@ -102,12 +104,33 @@ int main()
     motor_3_value = 0;
     motor_4_value = 0;
 
+    /*
+     * Turn on Extended DShot Telemetry.
+     *
+     * This is what feeds the per-motor temperature / voltage / current columns
+     * in the GUI. They are NOT KISS telemetry - they arrive as extended frames
+     * on the DShot signal wire, interleaved with eRPM - and the ESC sends none
+     * of them until it receives command 13. That command was never sent, so
+     * those columns read 0 forever while eRPM worked perfectly: the decode in
+     * telemetry.c was right, it was simply never given anything to decode.
+     * Same shape of bug as the KISS telemetry request bit.
+     *
+     * Sent here, after the disarm loop, so the motors are provably at zero.
+     * An ESC without EDT support ignores an unknown command, so this is safe
+     * to send unconditionally.
+     */
+    USART3_SendString("Enabling extended DShot telemetry");
+    send_dshot_command_all(DSHOT_CMD_EXTENDED_TELEMETRY_ENABLE, EDT_ENABLE_REPEATS);
+
     // **NEW: Initialize watchdog**
     watchdog_feed();
 
     uint64_t kiss_start_time = get_global_time() + 2000000; // 2 seconds
     static uint64_t last_kiss_request = 0;
     static uint64_t last_disconnect_check = 0;
+    // Left at 0: get_global_time() starts at boot, so the first retry lands one
+    // interval in, comfortably after the startup attempt above has been sent.
+    static uint64_t last_edt_enable = 0;
 #ifdef BENCH_THROTTLE_TEST
     static uint64_t last_bench_step = 0;
     static bool bench_ramping_up = true;
@@ -122,6 +145,21 @@ int main()
         // and the host does not see the device vanish mid-transaction.
         if (usb_cdc_bootloader_requested()) {
             systemResetToBootloader();      // does not return
+        }
+
+        // AM32/BLHeli configurator passthrough. fourway_run() blocks until the
+        // configurator exits, bit-banging the ESC bootloader on the same signal
+        // wires DShot uses - so DShot must stop for the duration. Motors are
+        // parked at 0 first: an ESC being reflashed must not also be armed.
+        if (fourway_pending()) {
+            motor_1_value = 0;
+            motor_2_value = 0;
+            motor_3_value = 0;
+            motor_4_value = 0;
+            update_motors();
+            fourway_run();
+            watchdog_feed();    // the host was busy configuring, not gone
+            continue;
         }
 
 #ifdef BENCH_THROTTLE_TEST
@@ -188,11 +226,54 @@ int main()
             if (get_global_time() - start > 10000) break;
         }
 
-        // Request KISS telemetry
+        // Diagnostic: sample the PB11 telemetry line when the host asks. Done
+        // here rather than in the USB ISR because it takes 60ms.
+        if (kiss_probe_request) {
+            kiss_run_line_probe();
+        }
+
+        // Realign the telemetry DMA if the USART saw an inter-frame gap. Done
+        // here, not in the IDLE ISR: at interrupt priority it preempted the
+        // motor DMA handlers and hung the board. See kiss_telemetry.c.
+        kiss_service_resync();
+
+        // Request KISS telemetry from ESC 1 at ~33Hz. Only motor 0 is asked
+        // because only ESC 1's TXD pad is wired to PB11 (see README "Telemetry
+        // wire"); asking the others would just time out. The request takes
+        // effect on the next update_motors() call, which raises the DShot
+        // telemetry bit - a 10-byte reply at 115200 takes ~0.9ms, so it lands
+        // well inside this interval.
         uint64_t current_time = get_global_time();
         if (current_time > kiss_start_time && current_time > last_kiss_request + 30000) {
             kiss_request_telemetry(0);
             last_kiss_request = current_time;
+        }
+
+        /*
+         * Keep retrying the EDT enable until the ESC actually starts sending
+         * extended frames.
+         *
+         * Sending it once at startup is not enough, and on the bench it is
+         * almost guaranteed to be wasted: this board is powered over USB while
+         * the ESCs run off the battery, so the usual order is USB first,
+         * battery second. The startup command then goes out to ESCs that are
+         * not powered yet; they boot afterwards in eRPM-only mode, and the
+         * per-motor temperature/voltage/current columns read 0 for the rest of
+         * the session. KISS telemetry never showed this problem because its
+         * request is re-sent at 33Hz and so recovers on its own.
+         *
+         * Guarded on all four motors being commanded below 48 (disarmed):
+         * send_dshot_command_all() forces throttle to the command value, which
+         * must never happen while the motors are running. It also blocks for
+         * EDT_ENABLE_REPEATS milliseconds, which is only acceptable at rest.
+         */
+        if (edt_frames_total == 0
+            && current_time > last_edt_enable + EDT_RETRY_INTERVAL_US
+            && *motor_1_value_pointer < 48 && *motor_2_value_pointer < 48
+            && *motor_3_value_pointer < 48 && *motor_4_value_pointer < 48) {
+            last_edt_enable = current_time;
+            send_dshot_command_all(DSHOT_CMD_EXTENDED_TELEMETRY_ENABLE,
+                                   EDT_ENABLE_REPEATS);
         }
 
         // Check for ESC disconnect

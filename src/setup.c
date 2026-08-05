@@ -19,6 +19,7 @@ static void setup_HSE(void);
 static void setup_PLL(void);
 static void setup_GPIOA(void);
 static void setup_GPIOB(void);
+static void setup_kiss_rx_pin(void);
 static void setup_bitbanging(void);
 static void setup_DMA(void);
 static volatile uint32_t systick_ms = 0;
@@ -47,6 +48,7 @@ void setup() {
     setup_PLL();
     setup_GPIOA();
     setup_GPIOB();
+    setup_kiss_rx_pin();
     setup_bitbanging();
     setup_DMA();
     setup_USART3();
@@ -142,10 +144,48 @@ static void setup_GPIOB(void) {
     RCC->AHB2ENR |= RCC_AHB2ENR_GPIOBEN;
     GPIOB->OSPEEDR |= (GPIO_OSPEEDR_OSPEED0 | GPIO_OSPEEDR_OSPEED1);
 
-    GPIOB->MODER |= (GPIO_MODER_MODE10_1 | GPIO_MODER_MODE11_1);
-    GPIOB->AFR[1] |= (7 << GPIO_AFRH_AFSEL10_Pos) | (7 << GPIO_AFRH_AFSEL11_Pos);
-    GPIOB->OSPEEDR |= (GPIO_OSPEEDR_OSPEED10 | GPIO_OSPEEDR_OSPEED11);
-    GPIOB->PUPDR |= GPIO_PUPDR_PUPD11_0;
+    // USART3 TX on PB10, alternate function 7. RX is configured separately -
+    // see setup_kiss_rx_pin() - because it may live on PC11 instead.
+    //
+    // MODER MUST be cleared before it is set. This was a bare |= carried over
+    // from the F405 build, where MODER resets to 0x00000000 (input) so OR-ing
+    // in 0b10 correctly selects alternate function. On the H5 MODER resets to
+    // ALL ONES (analog), so 0b11 | 0b10 == 0b11 and both pins stayed in analog
+    // mode: input buffer disconnected, IDR permanently 0, pull-ups disabled.
+    //
+    // The effect was that USART3 was never actually connected to its pins -
+    // KISS telemetry could never be received and the debug console never
+    // transmitted a byte. The latter went unnoticed because it needs an FTDI
+    // adapter to observe.
+    GPIOB->MODER = (GPIOB->MODER & ~GPIO_MODER_MODE10) | GPIO_MODER_MODE10_1;
+    GPIOB->AFR[1] = (GPIOB->AFR[1] & ~GPIO_AFRH_AFSEL10)
+                  | (7UL << GPIO_AFRH_AFSEL10_Pos);
+    GPIOB->OSPEEDR |= GPIO_OSPEEDR_OSPEED10;
+}
+
+/*
+ * USART3 RX - the pad the ESC's telemetry wire lands on. Selected by
+ * KISS_RX_PIN in global_constants.h; both options are AF7 and pin 11, so only
+ * the port differs. Pull-up enabled either way: a UART line idles high, and
+ * without it an unconnected pin floats and the line probe cannot tell "nothing
+ * connected" from "held low".
+ */
+static void setup_kiss_rx_pin(void) {
+#if KISS_RX_PIN == KISS_RX_ON_PC11
+    RCC->AHB2ENR |= RCC_AHB2ENR_GPIOCEN;
+    GPIOC->MODER = (GPIOC->MODER & ~GPIO_MODER_MODE11) | GPIO_MODER_MODE11_1;
+    GPIOC->AFR[1] = (GPIOC->AFR[1] & ~GPIO_AFRH_AFSEL11)
+                  | (7UL << GPIO_AFRH_AFSEL11_Pos);
+    GPIOC->OSPEEDR |= GPIO_OSPEEDR_OSPEED11;
+    GPIOC->PUPDR = (GPIOC->PUPDR & ~GPIO_PUPDR_PUPD11) | GPIO_PUPDR_PUPD11_0;
+#else
+    RCC->AHB2ENR |= RCC_AHB2ENR_GPIOBEN;
+    GPIOB->MODER = (GPIOB->MODER & ~GPIO_MODER_MODE11) | GPIO_MODER_MODE11_1;
+    GPIOB->AFR[1] = (GPIOB->AFR[1] & ~GPIO_AFRH_AFSEL11)
+                  | (7UL << GPIO_AFRH_AFSEL11_Pos);
+    GPIOB->OSPEEDR |= GPIO_OSPEEDR_OSPEED11;
+    GPIOB->PUPDR = (GPIOB->PUPDR & ~GPIO_PUPDR_PUPD11) | GPIO_PUPDR_PUPD11_0;
+#endif
 }
 
 static void setup_bitbanging(void) {
@@ -203,12 +243,27 @@ void setup_NVIC(void) {
 
     NVIC_EnableIRQ(GPDMA1_Channel2_IRQn);
     NVIC_SetPriority(GPDMA1_Channel2_IRQn, 11);
+
+    // LOWEST priority of anything here, below the motor channels at 13/14 as
+    // well as the KISS channel at 11. This was 12, which preempted the motor
+    // handlers - and those must re-arm for the BDShot response within ~33us of
+    // transmit-complete. Delaying one of them made its capture window close
+    // unserviced, so motors_ready_N never got set and the main loop hung for
+    // good. Nothing in the telemetry path is time-critical enough to justify
+    // ever preempting a motor channel.
+    NVIC_EnableIRQ(USART3_IRQn);
+    NVIC_SetPriority(USART3_IRQn, 15);
 }
 
 void setup_USART3(void) {
     RCC->APB1LENR |= RCC_APB1LENR_USART3EN;
+    // Kernel clock is PCLK1 (CCIPR1 USART3SEL left at its 0b000 reset value),
+    // and PCLK1 is 120MHz - the x2 rule in setup_HSE() applies to timers only,
+    // not to the USART. 120e6/115200 = 1041 -> 115274 baud, +0.06% error.
     USART3->BRR = (120 * 1000000) / DEBUG_SERIAL_BAUD_RATE;
-    USART3->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_UE;
+    // IDLEIE: the inter-frame gap is what realigns the KISS receive DMA - see
+    // USART3_IRQHandler() in kiss_telemetry.c.
+    USART3->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_UE | USART_CR1_IDLEIE;
 }
 
 void USART3_SendChar(char c) {

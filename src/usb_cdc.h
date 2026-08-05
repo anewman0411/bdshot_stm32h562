@@ -42,4 +42,8 @@ bool usb_cdc_ready(void);
  */
 bool usb_cdc_send(const uint8_t *data, uint16_t len);
 
+/* True while a bulk IN packet is still in flight. Callers that must send a
+ * multi-packet reply (the 4-way passthrough) poll this between packets. */
+bool usb_cdc_tx_busy(void);
+
 #endif /* USB_CDC_H_ */

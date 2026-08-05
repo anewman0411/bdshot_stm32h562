@@ -391,13 +391,21 @@ class MainWindow(QMainWindow):
             if self.freq < 800:  # Arbitrary threshold; adjust based on testing
                 print(f"Warning: Low freq {self.freq:.2f} Hz - possible serial overload")
 
-            motors, kiss = feedback
+            motors, kiss, edt = feedback
             if kiss:
                 ktemp, kvolt, kcurr, kcons = kiss
                 self.kiss_data["Temperature"] = ktemp
                 self.kiss_data["Voltage"] = kvolt
                 self.kiss_data["Current"] = kcurr
                 self.kiss_data["Consumption"] = kcons
+
+            # Per-motor EDT fields now arrive latched in every packet. They used
+            # to be decoded only when parse_telemetry() happened to be handed an
+            # extended frame, which is well under 1% of packets - so these
+            # columns sat at 0 no matter how long you watched.
+            if edt:
+                for i, fields in enumerate(edt):
+                    self.motor_data[i].update(fields)
 
             for i, fm in enumerate(motors):
                 result = SerialComm.parse_telemetry(fm, self.poles)

@@ -32,7 +32,8 @@ uint32_t dshot_bb_buffer_2_3[DSHOT_BB_BUFFER_LENGTH * DSHOT_BB_FRAME_SECTIONS];
 
 // UART DMA buffers
 uint8_t rx_buffer[11];
-uint8_t tx_buffer[32];
+// 47 bytes max: 1 sync + 8 tele + 20 EDT + 16 KISS floats + 2 CRC.
+uint8_t tx_buffer[64];
 
 #if USE_MAD_FILTER
 // eRPM history for MAD filtering (changed from RPM)
